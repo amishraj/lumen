@@ -26,7 +26,11 @@ class AuroraBottomNav extends StatelessWidget {
     required this.onSelect,
     required this.nodes,
     required this.expanded,
+    this.hasIptv = true,
   });
+
+  /// Debrid-only setups carry no Live/Sports tabs at all.
+  final bool hasIptv;
 
   static const tabs = [
     AuroraTabSpec(AuroraTab.home, 'Home', Icons.home_rounded),
@@ -85,6 +89,9 @@ class AuroraBottomNav extends StatelessWidget {
                       fit: BoxFit.scaleDown,
                       child: Row(mainAxisSize: MainAxisSize.min, children: [
                         for (final t in tabs)
+                          if (hasIptv ||
+                              (t.tab != AuroraTab.live &&
+                                  t.tab != AuroraTab.sports))
                           _NavItem(
                             spec: t,
                             selected: selected == t.tab.index,

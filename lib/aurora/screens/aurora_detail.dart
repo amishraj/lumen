@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/models/models.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../state/detail_bundle.dart';
+import '../../state/downloads.dart';
 import '../../state/providers.dart';
 import '../../shared/smooth_scroll.dart';
 import '../../shared/title_utils.dart';
@@ -57,6 +58,52 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
     Future.delayed(const Duration(milliseconds: 500), () {
       if (mounted) unawaited(AuroraPlayback.prefetch(ref, item));
     });
+  }
+
+  /// The offline affordance, state-aware: Download → progress → Downloaded.
+  /// Managing (pause / delete) lives on the Downloads screen; this button is
+  /// only ever the next obvious step.
+  Widget _downloadButton() {
+    final key = movieProgressKey(cleanTitle(item.name).title);
+    final t = ref.watch(downloadForKeyProvider(key));
+    final (label, icon) = switch (t?.status) {
+      null => ('Download', Icons.download_rounded),
+      DownloadStatus.done => ('Downloaded', Icons.download_done_rounded),
+      DownloadStatus.error => ('Retry download', Icons.refresh_rounded),
+      DownloadStatus.paused => ('Resume download', Icons.play_arrow_rounded),
+      _ => (
+          t!.fraction == null
+              ? 'Downloading…'
+              : 'Downloading ${(t.fraction! * 100).round()}%',
+          Icons.downloading_rounded
+        ),
+    };
+    return AuroraPillButton(
+      label: label,
+      icon: icon,
+      onPressed: () async {
+        final messenger = ScaffoldMessenger.of(context);
+        switch (t?.status) {
+          case null:
+            final msg = await startMovieDownload(ref, item);
+            messenger.showSnackBar(SnackBar(
+                backgroundColor: Aurora.bgRaised,
+                content:
+                    Text(msg, style: const TextStyle(color: Aurora.text))));
+          case DownloadStatus.error:
+            await retryDownload(ref, t!);
+          case DownloadStatus.paused:
+            await ref.read(downloadManagerProvider.notifier).resume(t!.key);
+          case DownloadStatus.done:
+            messenger.showSnackBar(const SnackBar(
+                backgroundColor: Aurora.bgRaised,
+                content: Text('Saved for offline — manage in Downloads.',
+                    style: TextStyle(color: Aurora.text))));
+          default:
+            await ref.read(downloadManagerProvider.notifier).pause(t!.key);
+        }
+      },
+    );
   }
 
   Future<void> _play(PlayPreference pref, {double? resumeFraction}) async {
@@ -255,6 +302,7 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
                         icon: isFav ? Icons.check_rounded : Icons.add_rounded,
                         onPressed: () => _toggleList(isFav),
                       ),
+                      if (downloadsSupported) _downloadButton(),
                     ]),
                     if (rdOn)
                       const Padding(

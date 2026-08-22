@@ -72,6 +72,7 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
     dynamic because,
     List<TmdbGenre> genres,
     List<TraktItem>? watchlist,
+    bool hasIptv,
   ) {
     return [
       // Capped to the most recent slice: a Trakt account wired up to a
@@ -116,7 +117,10 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
           ),
       () => posterShelf('My List', ref.watch(auroraMyListProvider).valueOrNull),
       // IPTV-derived: hidden (not skeletoned) until ready, subscribed only
-      // when scrolled to — IPTV must never gate the debrid-first home.
+      // when scrolled to — IPTV must never gate the debrid-first home. On a
+      // debrid-only setup these rows are not built AT ALL: absent from the
+      // sliver list, providers never subscribed, zero cost.
+      if (hasIptv)
       () => _DeferredRow(
             (context, dref) => AuroraShelf<StreamItem>(
               title: 'Live Now',
@@ -151,7 +155,9 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
               ),
             ),
           ),
-      // IPTV library samples: hidden while loading, like Live Now.
+      // IPTV library samples: hidden while loading, like Live Now — and gone
+      // entirely on a debrid-only setup.
+      if (hasIptv)
       () => _DeferredRow(
             (context, dref) => AuroraShelf<StreamItem>(
               title: 'Movies for You',
@@ -167,6 +173,7 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
               ),
             ),
           ),
+      if (hasIptv)
       () => _DeferredRow(
             (context, dref) => AuroraShelf<StreamItem>(
               title: 'TV Shows',
@@ -273,7 +280,7 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
 
     final rows = _rows(context, posterShelf, wideShelf, posterW, wideW, liveW,
         posterRow, wideRow, liveRow, cwSplit, cwOwn, cwExternal, because,
-        genres, watchlist);
+        genres, watchlist, ref.watch(hasIptvProvider));
 
     return AuroraRowScope(
       // Row-aware Up/Down: a page of horizontal rails stacked vertically, so

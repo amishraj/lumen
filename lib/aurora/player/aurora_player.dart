@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
@@ -14,6 +15,7 @@ import '../../data/sources/opensubtitles_service.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/trakt_service.dart';
 import '../../state/live_quality.dart';
+import '../../state/downloads.dart';
 import '../../state/playback_engine.dart';
 import '../../state/providers.dart';
 import '../../state/sync_providers.dart';
@@ -27,6 +29,7 @@ import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_image.dart';
 import '../widgets/aurora_panel.dart';
 import '../widgets/aurora_source_sheet.dart';
+import 'mini_player.dart';
 
 /// Structured identity of what's playing (for scrobbling + Real-Debrid switch).
 /// [episodes] holds (season, episode) per queue index for series; [iptvUrl] is
@@ -183,6 +186,19 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
   /// That is how a lock button and a brightness rail, neither of which a remote
   /// can even reach, ended up on the TV. See [DeviceClass].
   bool _phoneUi(BuildContext context) => DeviceClass.isHandheld;
+
+  /// Miniplayer eligibility. Needs the GlobalKey [pushAuroraPlayer] attaches
+  /// (a keyless screen cannot be reparented with its state), and is a
+  /// pointer-first feature: macOS and iOS per the product ask, never TV.
+  bool get _canMinimize =>
+      (Platform.isMacOS || Platform.isIOS) &&
+      !DeviceClass.isTv &&
+      widget.key is GlobalKey;
+
+  void _minimize() {
+    if (!_canMinimize) return;
+    minimizeAuroraPlayer(ref, context, widget);
+  }
 
   /// Notifier, not setState: a drag fires dozens of updates a second and only
   /// the rail may rebuild — never the whole player Stack.
@@ -585,7 +601,23 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
 
   Future<void> _maybeResolveDebrid() async {
     final ctx = widget.playContext;
-    if (_isLive || ctx?.episodes == null) return; // only series episodes
+    if (_isLive) return;
+    // A finished download beats every network source — it plays with no
+    // network at all, which is the whole point of having it. Checked for
+    // movies AND episodes (the guards below narrow to episodes only).
+    final dlKey = _choiceKeyAt(_index);
+    if (dlKey != null && !_urlOverrides.containsKey(_index)) {
+      try {
+        final path = await ref
+            .read(downloadManagerProvider.notifier)
+            .playablePath(dlKey);
+        if (path != null) {
+          _urlOverrides[_index] = path;
+          return;
+        }
+      } catch (_) {/* downloads unavailable — stream as normal */}
+    }
+    if (ctx?.episodes == null) return; // only series episodes below
     if (_urlOverrides.containsKey(_index)) return; // already chosen a source
     // The link that played this episode LAST time plays again instantly — no
     // imdb lookup, no scrape, no 8s stall. Dead links self-repair via
@@ -998,6 +1030,85 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     super.dispose();
   }
 
+  /// The floating-card face: the video, a scrim with pause/close, a progress
+  /// hairline, and tap-anywhere-else to expand. Deliberately free of focus
+  /// nodes, PopScope and panels — the card is a pointer surface.
+  Widget _buildMini(BuildContext context) {
+    final frac = _lastDurMs > 0 ? (_lastPosMs / _lastDurMs).clamp(0.0, 1.0) : null;
+    return Stack(fit: StackFit.expand, children: [
+      Video(
+        controller: _controller,
+        controls: NoVideoControls,
+        fit: BoxFit.cover,
+      ),
+      // Tap = expand. Under the buttons so they win their own hits.
+      Positioned.fill(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => expandMiniPlayer(ref),
+        ),
+      ),
+      if (_buffering)
+        const Center(
+          child: SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(
+                  strokeWidth: 2, color: Colors.white)),
+        ),
+      // Top scrim + controls.
+      Positioned(
+        top: 0,
+        left: 0,
+        right: 0,
+        child: DecoratedBox(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0x99000000), Color(0x00000000)],
+            ),
+          ),
+          child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            IconButton(
+              iconSize: 20,
+              color: Colors.white,
+              tooltip: _playing ? 'Pause' : 'Play',
+              icon: Icon(_playing
+                  ? Icons.pause_rounded
+                  : Icons.play_arrow_rounded),
+              onPressed: () => _player.playOrPause(),
+            ),
+            IconButton(
+              iconSize: 20,
+              color: Colors.white,
+              tooltip: 'Close',
+              icon: const Icon(Icons.close_rounded),
+              onPressed: () => closeMiniPlayer(ref),
+            ),
+          ]),
+        ),
+      ),
+      // Progress hairline (never for live).
+      if (frac != null && !_isLive)
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: SizedBox(
+            height: 3,
+            child: Stack(children: [
+              Container(color: const Color(0x33FFFFFF)),
+              FractionallySizedBox(
+                widthFactor: frac,
+                child: Container(color: Aurora.accent),
+              ),
+            ]),
+          ),
+        ),
+    ]);
+  }
+
   // ---- Controls visibility -------------------------------------------------
 
   void _showControls({bool focusFirst = true}) {
@@ -1333,6 +1444,10 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
     final isFav = _current.id != null && favs.contains(_current.id);
     final rdOn = ref.watch(rdEnabledProvider).valueOrNull ?? false;
+    // Reparented into the floating card: wear the mini face. Everything else
+    // in this State — subscriptions, checkpoints, scrobbling — runs on.
+    if (MiniPlayerScope.of(context)) return _buildMini(context);
+
     final showSpinner = _buffering && !_reconnecting && _error == null;
     final panelOpen = _panel != _Panel.none;
     final pausedPinned = !_playing && !_isLive && _error == null;
@@ -1763,6 +1878,15 @@ class _Chrome extends StatelessWidget {
   List<Widget> _actions() {
     const gap = SizedBox(width: 8);
     return [
+      if (state._canMinimize) ...[
+        AuroraIconButton(
+          icon: Icons.picture_in_picture_alt_rounded,
+          tooltip: 'Miniplayer',
+          onActivity: state._resetHideTimer,
+          onPressed: state._minimize,
+        ),
+        gap,
+      ],
       if (phone) ...[
         AuroraIconButton(
           icon: Icons.lock_outline_rounded,

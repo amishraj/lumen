@@ -14,6 +14,7 @@ import '../widgets/aurora_panel.dart';
 import '../widgets/aurora_shelf.dart';
 import '../widgets/aurora_up_to_nav.dart';
 import '../aurora_navigation.dart';
+import '../player/mini_player.dart';
 
 /// Sports hub. Top: today's REAL fixtures per sport (live guide from ESPN's
 /// public scoreboards) — tap a game and Lumen finds the matching IPTV event
@@ -41,8 +42,8 @@ class AuroraSportsPage extends ConsumerWidget {
     if (candidates.length == 1) {
       pushFromTab(
           ref,
-          Navigator.of(context).push(MaterialPageRoute(
-              builder: (_) => AuroraPlayerScreen(item: candidates.first))));
+          pushAuroraPlayer(context, ref,
+              (k) => AuroraPlayerScreen(key: k, item: candidates.first)));
       return;
     }
     // Several plausible feeds — let the user pick (D-pad friendly rows).
@@ -94,13 +95,16 @@ class AuroraSportsPage extends ConsumerWidget {
       final at = candidates.indexOf(picked);
       pushFromTab(
           ref,
-          Navigator.of(context).push(MaterialPageRoute(
-            builder: (_) => AuroraPlayerScreen(
+          pushAuroraPlayer(
+            context,
+            ref,
+            (k) => AuroraPlayerScreen(
+              key: k,
               item: picked,
               queue: candidates,
               startIndex: at < 0 ? 0 : at,
             ),
-          )));
+          ));
     }
   }
 
@@ -186,13 +190,16 @@ class AuroraSportsPage extends ConsumerWidget {
                     width: w,
                     onTap: () => pushFromTab(
                         ref,
-                        Navigator.of(context).push(MaterialPageRoute(
-                          builder: (_) => AuroraPlayerScreen(
+                        pushAuroraPlayer(
+                          context,
+                          ref,
+                          (k) => AuroraPlayerScreen(
+                            key: k,
                             item: it,
                             queue: items,
                             startIndex: j,
                           ),
-                        ))),
+                        )),
                   ),
                 );
               },

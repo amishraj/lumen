@@ -6,10 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/models/models.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/sources/realdebrid_service.dart';
+import '../state/downloads.dart';
 import '../state/providers.dart';
 import '../shared/title_utils.dart';
 import 'aurora_theme.dart';
 import 'player/aurora_player.dart';
+import 'player/mini_player.dart';
 
 /// How a title should be played.
 enum PlayPreference {
@@ -92,6 +94,34 @@ class AuroraPlayback {
     double? resumeFraction,
   }) async {
     final title = cleanTitle(item.name).title;
+    // Downloaded? Play the file and skip resolution entirely — this is the
+    // offline path, so it must not depend on TMDB, Torrentio or the library.
+    try {
+      final path = await ref
+          .read(downloadManagerProvider.notifier)
+          .playablePath(movieProgressKey(title));
+      if (path != null && context.mounted) {
+        final route = pushAuroraPlayer(
+          context,
+          ref,
+          (k) => AuroraPlayerScreen(
+            key: k,
+            item: item.copyWith(url: path),
+            resumeFraction: resumeFraction,
+            playContext: AuroraPlayContext(title: title),
+          ),
+        );
+        route.then((_) {
+          try {
+            ref.invalidate(continueWatchingProvider);
+            ref.invalidate(recentlyWatchedProvider);
+            ref.invalidate(watchedIdsProvider);
+            ref.invalidate(progressFractionsProvider);
+          } catch (_) {}
+        });
+        return;
+      }
+    } catch (_) {/* downloads unavailable — resolve as normal */}
     // The IPTV lookup (local DB) and the debrid-enabled read are independent —
     // run them together instead of serially before the scrape.
     final iptvFuture = iptvUrlFor(ref, item);
@@ -170,8 +200,11 @@ class AuroraPlayback {
     // moment the player is popped (mirrors openAuroraItem's series/live
     // refresh) — otherwise the watched checkmark on posters/cards only
     // updated once the Detail screen *also* closed, not right after playback.
-    final route = Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => AuroraPlayerScreen(
+    final route = pushAuroraPlayer(
+      context,
+      ref,
+      (k) => AuroraPlayerScreen(
+        key: k,
         item: item.copyWith(url: playUrl),
         resumeFraction: resumeFraction,
         playContext: AuroraPlayContext(
@@ -181,7 +214,7 @@ class AuroraPlayback {
           rememberedUrl: fromRemembered,
         ),
       ),
-    ));
+    );
     route.then((_) {
       try {
         ref.invalidate(continueWatchingProvider);

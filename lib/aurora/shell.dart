@@ -205,6 +205,18 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
     final tab = ref.watch(auroraTabProvider);
     final active = ref.watch(activePlaylistProvider);
     final compact = Aurora.isCompact(context);
+    // Debrid-only setup: Live and Sports don't exist. Not disabled — absent.
+    final hasIptv = ref.watch(hasIptvProvider);
+    if (!hasIptv &&
+        (tab == AuroraTab.live.index || tab == AuroraTab.sports.index)) {
+      // The selected tab just ceased to exist (the last IPTV source was
+      // removed while it was open). Land on Home rather than a hidden page.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          ref.read(auroraTabProvider.notifier).state = AuroraTab.home.index;
+        }
+      });
+    }
     // Publish the selected tab's node so pages can return focus to the nav
     // (▲ from their top row). Done here, not in a bar, because on compact the
     // tabs are split between the header and the floating bottom bar.
@@ -337,6 +349,7 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
                 onSelect: _select,
                 nodes: _nodes,
                 expanded: _navExpanded,
+                hasIptv: hasIptv,
               ),
             ),
         ]),
@@ -553,6 +566,8 @@ class _TopBarState extends ConsumerState<_TopBar> {
               clipBehavior: Clip.none,
               child: Row(children: [
                 for (final t in _mainTabs)
+                  if (ref.watch(hasIptvProvider) ||
+                      (t.tab != AuroraTab.live && t.tab != AuroraTab.sports))
                   _TabItem(
                     spec: t,
                     selected: widget.selected == t.tab.index,

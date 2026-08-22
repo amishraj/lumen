@@ -9,6 +9,7 @@ import '../state/providers.dart';
 import '../shared/title_utils.dart';
 import 'aurora_providers.dart';
 import 'player/aurora_player.dart';
+import 'player/mini_player.dart';
 import 'screens/aurora_detail.dart';
 import 'screens/aurora_series.dart';
 
@@ -86,13 +87,16 @@ void openAuroraItem(
       final index = liveQueue == null
           ? 0
           : liveQueue.indexWhere((e) => e.id == item.id && e.url == item.url);
-      route = Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => AuroraPlayerScreen(
+      route = pushAuroraPlayer(
+        context,
+        ref,
+        (k) => AuroraPlayerScreen(
+          key: k,
           item: item,
           queue: queue,
           startIndex: index < 0 ? 0 : index,
         ),
-      ));
+      );
   }
   if (item.kind == StreamKind.live) {
     route.then((_) => _restoreTab(ref, openedFromTab));

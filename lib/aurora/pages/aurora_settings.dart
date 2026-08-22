@@ -14,8 +14,10 @@ import '../../shared/widgets/rd_connect_sheet.dart';
 import '../../shared/widgets/tv_text_field.dart';
 import '../aurora_focus.dart';
 import '../../main.dart' show bootFirstFrameMs;
+import '../../state/downloads.dart';
 import '../aurora_theme.dart';
 import '../screens/aurora_account.dart';
+import '../screens/aurora_downloads.dart';
 import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_shelf.dart';
 import '../widgets/aurora_up_to_nav.dart';
@@ -72,6 +74,18 @@ class AuroraSettingsPage extends ConsumerWidget {
                 onTap: () => Navigator.of(context).push(
                     MaterialPageRoute(builder: (_) => const AddSourceScreen())),
               ),
+              if (downloadsSupported) ...[
+                const AuroraSectionHeader('Downloads'),
+                AuroraListRow(
+                  icon: Icons.download_rounded,
+                  iconColor: Aurora.accent,
+                  title: 'Downloads',
+                  subtitle: _downloadsSummary(ref),
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                      builder: (_) => const AuroraDownloadsScreen())),
+                ),
+                _DownloadQualityRow(),
+              ],
               const AuroraSectionHeader('Integrations'),
               AuroraListRow(
                 icon: Icons.check_circle,
@@ -251,6 +265,40 @@ class AuroraSettingsPage extends ConsumerWidget {
 /// Keyboard-safe key/token entry for the 10-foot UI: title + help at the top,
 /// the field just below (well clear of the docked on-screen keyboard), inside a
 /// scrollable so it auto-scrolls into view if anything would cover it.
+/// One-line storage feedback for the settings row.
+String _downloadsSummary(WidgetRef ref) {
+  final tasks = ref.watch(downloadManagerProvider);
+  if (tasks.isEmpty) return 'Save movies & episodes for offline';
+  final used = tasks.fold<int>(0, (s, t) => s + t.receivedBytes);
+  final active = tasks
+      .where((t) =>
+          t.status == DownloadStatus.active || t.status == DownloadStatus.queued)
+      .length;
+  return '${tasks.length} ${tasks.length == 1 ? 'title' : 'titles'} · '
+      '${formatBytes(used)}'
+      '${active > 0 ? ' · $active downloading' : ''}';
+}
+
+/// Low / Medium / High download size, cycled in place — no sub-screen for a
+/// three-way choice.
+class _DownloadQualityRow extends ConsumerWidget {
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final q = ref.watch(downloadQualityProvider).valueOrNull ??
+        DownloadQuality.medium;
+    return AuroraListRow(
+      icon: Icons.high_quality_rounded,
+      title: 'Download quality: ${q.label}',
+      subtitle: q.hint,
+      onTap: () {
+        final next = DownloadQuality
+            .values[(q.index + 1) % DownloadQuality.values.length];
+        setDownloadQuality(ref, next);
+      },
+    );
+  }
+}
+
 class _KeyEntryScreen extends StatelessWidget {
   const _KeyEntryScreen({
     required this.title,

@@ -10,6 +10,9 @@ import '../screens/aurora_continue.dart';
 import '../widgets/aurora_cards.dart';
 import '../widgets/aurora_shelf.dart';
 import '../widgets/aurora_up_to_nav.dart';
+import '../../state/downloads.dart';
+import '../screens/aurora_downloads.dart';
+import '../widgets/aurora_buttons.dart';
 
 /// Everything that's *yours*: in-progress, favorites by type, recent history.
 class AuroraMyStuffPage extends ConsumerWidget {
@@ -67,6 +70,11 @@ class AuroraMyStuffPage extends ConsumerWidget {
       else
         SliverList(
           delegate: SliverChildListDelegate.fixed([
+            if (downloadsSupported)
+              Padding(
+                padding: EdgeInsets.fromLTRB(margin, 18, margin, 0),
+                child: _DownloadsEntry(),
+              ),
             // Capped like Home's — the › header opens the full list.
             AuroraShelf<StreamItem>(
               title: 'Continue Watching',
@@ -154,6 +162,29 @@ class AuroraMyStuffPage extends ConsumerWidget {
           ]),
         ),
     ]),
+      ),
+    );
+  }
+}
+
+
+/// Compact gateway to the Downloads screen, with live storage feedback.
+class _DownloadsEntry extends ConsumerWidget {
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final tasks = ref.watch(downloadManagerProvider);
+    final used = tasks.fold<int>(0, (s, t) => s + t.receivedBytes);
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 560),
+      child: AuroraListRow(
+        icon: Icons.download_rounded,
+        iconColor: Aurora.accent,
+        title: 'Downloads',
+        subtitle: tasks.isEmpty
+            ? 'Save movies & episodes to watch offline'
+            : '${tasks.length} ${tasks.length == 1 ? 'title' : 'titles'} · ${formatBytes(used)} on this device',
+        onTap: () => Navigator.of(context).push(MaterialPageRoute(
+            builder: (_) => const AuroraDownloadsScreen())),
       ),
     );
   }

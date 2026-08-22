@@ -19,6 +19,8 @@ import '../player/aurora_player.dart';
 import '../widgets/aurora_badges.dart';
 import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_image.dart';
+import '../../state/downloads.dart';
+import '../player/mini_player.dart';
 
 /// Series page: cinematic header, a season selector, then large episode cards.
 ///
@@ -229,8 +231,11 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
   Future<void> _play(List<Episode> all, Episode ep) async {
     final queue = all.map(_toItem).toList();
     final index = all.indexOf(ep);
-    await Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => AuroraPlayerScreen(
+    await pushAuroraPlayer(
+      context,
+      ref,
+      (k) => AuroraPlayerScreen(
+        key: k,
         item: queue[index < 0 ? 0 : index],
         queue: queue,
         startIndex: index < 0 ? 0 : index,
@@ -244,7 +249,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
           ],
         ),
       ),
-    ));
+    );
     // Refresh seen/continue marks after watching: the per-episode checkmarks
     // in this list (local state), plus the global providers that back the
     // show's own "watched" badge and Continue Watching/Recently Watched on
@@ -711,6 +716,13 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
                 progress: _progFor(ep),
                 watched: _isWatched(ep),
                 isResume: isResume,
+                downloadAction: (downloadsSupported && !_editingWatched)
+                    ? _EpisodeDownloadButton(
+                        showName: widget.series.name,
+                        episode: ep,
+                        episodeTitle: _titleFor(ep),
+                      )
+                    : null,
                 editing: _editingWatched,
                 // In edit mode the primary action toggles instead of playing,
                 // and the card says so — the meaning of a press is never
@@ -928,12 +940,16 @@ class _EpisodeCard extends StatelessWidget {
     required this.isResume,
     required this.onPlay,
     this.editing = false,
+    this.downloadAction,
   });
 
   /// Edit mode: the card shows a checkbox and [onPlay] toggles watched instead
   /// of starting playback. The visual change is the point — a control whose
   /// meaning silently changed would be worse than the button it replaced.
   final bool editing;
+
+  /// Offline affordance (macOS / iOS): null hides it entirely.
+  final Widget? downloadAction;
 
   final Episode episode;
   final TmdbEpisode? meta;
@@ -1101,6 +1117,10 @@ class _EpisodeCard extends StatelessWidget {
                     const SizedBox(width: 8),
                     const _WatchedPill(),
                   ],
+                  if (downloadAction != null) ...[
+                    const SizedBox(width: 6),
+                    downloadAction!,
+                  ],
                 ]),
                 const SizedBox(height: 4),
                 // Status line.
@@ -1143,6 +1163,90 @@ class _EpisodeCard extends StatelessWidget {
           ),
         ]),
       ),
+    );
+  }
+}
+
+/// Per-episode offline toggle: download → live progress ring → done check.
+/// Errors and pause/delete are managed on the Downloads screen; this stays a
+/// one-tap affordance.
+class _EpisodeDownloadButton extends ConsumerWidget {
+  const _EpisodeDownloadButton({
+    required this.showName,
+    required this.episode,
+    required this.episodeTitle,
+  });
+
+  final String showName;
+  final Episode episode;
+  final String episodeTitle;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final key = episodeKey(
+        cleanTitle(showName).title, episode.season, episode.episode);
+    final t = ref.watch(downloadForKeyProvider(key));
+    final status = t?.status;
+    final icon = switch (status) {
+      null => Icons.download_for_offline_outlined,
+      DownloadStatus.done => Icons.download_done_rounded,
+      DownloadStatus.error => Icons.refresh_rounded,
+      DownloadStatus.paused => Icons.play_arrow_rounded,
+      _ => null, // progress ring instead
+    };
+    return SizedBox(
+      width: 30,
+      height: 30,
+      child: icon == null
+          ? Padding(
+              padding: const EdgeInsets.all(6),
+              child: CircularProgressIndicator(
+                  strokeWidth: 2.2, value: t?.fraction, color: Aurora.accent),
+            )
+          : IconButton(
+              padding: EdgeInsets.zero,
+              iconSize: 20,
+              color: status == DownloadStatus.done
+                  ? Aurora.good
+                  : Aurora.textDim,
+              tooltip: switch (status) {
+                null => 'Download episode',
+                DownloadStatus.done => 'Downloaded',
+                DownloadStatus.error => 'Retry download',
+                _ => 'Resume download',
+              },
+              icon: Icon(icon),
+              onPressed: () async {
+                final messenger = ScaffoldMessenger.of(context);
+                switch (status) {
+                  case null:
+                    final msg = await startEpisodeDownload(
+                      ref,
+                      showName: showName,
+                      episodeTitle: episodeTitle,
+                      season: episode.season,
+                      episode: episode.episode,
+                      iptvUrl:
+                          episode.url.isNotEmpty ? episode.url : null,
+                    );
+                    messenger.showSnackBar(SnackBar(
+                        backgroundColor: Aurora.bgRaised,
+                        content: Text(msg,
+                            style: const TextStyle(color: Aurora.text))));
+                  case DownloadStatus.error:
+                    await retryDownload(ref, t!);
+                  case DownloadStatus.paused:
+                    await ref
+                        .read(downloadManagerProvider.notifier)
+                        .resume(t!.key);
+                  default:
+                    messenger.showSnackBar(const SnackBar(
+                        backgroundColor: Aurora.bgRaised,
+                        content: Text('Saved for offline.',
+                            style: TextStyle(color: Aurora.text))));
+                }
+              },
+            ),
     );
   }
 }

@@ -52,7 +52,7 @@ class AppDatabase {
         p.join((await getApplicationSupportDirectory()).path, 'lumen.db');
     final db = await openDatabase(
       path,
-      version: 5,
+      version: 6,
       // Forward-compat: a future schema version must not brick this binary.
       // With onDowngrade unset, sqflite treats opening a NEWER db as an error,
       // so rolling back an APK after a schema bump would make the app
@@ -73,12 +73,14 @@ class AppDatabase {
         await _createV3(db);
         await _createV4(db);
         await _createV5(db);
+        await _createV6(db);
       },
       onUpgrade: (db, from, to) async {
         if (from < 2) await _createV2(db);
         if (from < 3) await _createV3(db);
         if (from < 4) await _createV4(db);
         if (from < 5) await _createV5(db);
+        if (from < 6) await _createV6(db);
       },
     );
     // The v5 backfill runs OUTSIDE onUpgrade, gated on a marker: if it
@@ -339,6 +341,36 @@ class AppDatabase {
     // The epg table shipped in v1 with readers and NO writer, ever — the
     // now/next UI it fed never rendered a row. Feature honestly removed.
     await db.execute('DROP TABLE IF EXISTS epg');
+  }
+
+  /// v6: offline downloads (macOS / iOS).
+  ///
+  /// `key` is the SAME portable identity the progress tables use —
+  /// `movie:<tk>` for films, `<tk>|s{n}e{n}` for episodes — so "is this
+  /// downloaded?" is one indexed read from any surface that already knows the
+  /// title, and the player's resolve chain can prefer the local file with the
+  /// key it already computes. Device-local by design: rows carry absolute file
+  /// paths and never sync.
+  static Future<void> _createV6(Database db) async {
+    await db.execute("""
+      CREATE TABLE IF NOT EXISTS downloads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        show_title TEXT,
+        kind TEXT NOT NULL,
+        season INTEGER,
+        episode INTEGER,
+        url TEXT NOT NULL,
+        path TEXT NOT NULL,
+        total_bytes INTEGER,
+        received_bytes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        error TEXT,
+        quality TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )""");
   }
 
   /// The v5 data fold. Merge decisions run in Dart through [mergeWatch] — the
@@ -1807,6 +1839,96 @@ class AppDatabase {
     } finally {
       await cursor.close();
     }
+  }
+
+  // ---- Downloads (v6) ------------------------------------------------------
+
+  /// Insert or reset a download row. An existing row for [key] is replaced —
+  /// re-downloading a title starts that title over, never duplicates it.
+  Future<void> downloadUpsert({
+    required String key,
+    required String title,
+    String? showTitle,
+    required String kind, // 'movie' | 'episode'
+    int? season,
+    int? episode,
+    required String url,
+    required String path,
+    required String status,
+    String? quality,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await db.insert(
+      'downloads',
+      {
+        'key': key,
+        'title': title,
+        'show_title': showTitle,
+        'kind': kind,
+        'season': season,
+        'episode': episode,
+        'url': url,
+        'path': path,
+        'total_bytes': null,
+        'received_bytes': 0,
+        'status': status,
+        'error': null,
+        'quality': quality,
+        'created_at': now,
+        'updated_at': now,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<Map<String, Object?>>> downloadsAll() =>
+      db.query('downloads', orderBy: 'created_at DESC');
+
+  Future<Map<String, Object?>?> downloadByKey(String key) async {
+    final rows =
+        await db.query('downloads', where: 'key=?', whereArgs: [key], limit: 1);
+    return rows.isEmpty ? null : rows.first;
+  }
+
+  Future<void> downloadProgress(String key,
+      {required int receivedBytes, int? totalBytes}) async {
+    await db.update(
+      'downloads',
+      {
+        'received_bytes': receivedBytes,
+        if (totalBytes != null) 'total_bytes': totalBytes,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'key=?',
+      whereArgs: [key],
+    );
+  }
+
+  Future<void> downloadStatus(String key, String status,
+      {String? error, String? url}) async {
+    await db.update(
+      'downloads',
+      {
+        'status': status,
+        'error': error,
+        if (url != null) 'url': url,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'key=?',
+      whereArgs: [key],
+    );
+  }
+
+  Future<void> downloadDelete(String key) async {
+    await db.delete('downloads', where: 'key=?', whereArgs: [key]);
+  }
+
+  /// Bytes on disk across every download, finished or not — the storage
+  /// number the Downloads screen reports.
+  Future<int> downloadsBytes() async {
+    final v = Sqflite.firstIntValue(
+        await db.rawQuery('SELECT SUM(received_bytes) FROM downloads'));
+    return v ?? 0;
   }
 
   Future<Set<int>> watchedIds(int playlistId) async {

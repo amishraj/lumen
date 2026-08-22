@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart' hide Playlist;
 
 import 'aurora/aurora_theme.dart';
+import 'aurora/player/mini_player.dart';
 import 'aurora/shell.dart';
 import 'data/models/models.dart';
 import 'shared/device_class.dart';
@@ -104,7 +105,10 @@ class LumenApp extends StatelessWidget {
             SingleActivator(LogicalKeyboardKey.select): ActivateIntent(),
             SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent(),
           },
-          child: child!,
+          // The miniplayer floats ABOVE the Navigator: it must stay on screen
+          // while the user pushes and pops routes beneath it. Renders nothing
+          // when no session is minimized.
+          child: Stack(children: [child!, const MiniPlayerHost()]),
         ),
       ),
       home: const LumenRoot(),

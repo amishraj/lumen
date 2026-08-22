@@ -264,6 +264,62 @@ class RealDebridService {
     return pool.first;
   }
 
+  /// Pick a stream for DOWNLOADING at a target size/fidelity tier.
+  ///
+  /// Streaming's [pickBest] optimises for "starts fast, looks good on this
+  /// connection". A download optimises for "fits on the device and survives a
+  /// flight", so the bands are explicit and user-chosen:
+  ///
+  ///   low    — smallest watchable file: 720p-or-below, floor high enough to
+  ///            skip 200 MB mush (movie ≥ 400 MB, episode ≥ 100 MB).
+  ///   medium — the streaming smart pick: compact 1080p in a sane band.
+  ///   high   — best fidelity that isn't a remux: 1080p, LARGEST file inside
+  ///            a hard cap (movie ≤ 12 GB, episode ≤ 4.5 GB).
+  ///
+  /// Unknown-size entries are only eligible when nothing sized fits — a
+  /// download must know roughly what it is about to cost.
+  static RdStream? pickForDownload(List<RdStream> list, DownloadQuality q,
+      {bool isEpisode = false}) {
+    if (list.isEmpty) return null;
+    if (q == DownloadQuality.medium) return pickBest(list, isEpisode: isEpisode);
+
+    List<RdStream> tier(bool Function(RdStream) test) =>
+        list.where(test).toList();
+
+    if (q == DownloadQuality.low) {
+      // Prefer 720p, then 480p/SD, then whatever exists; smallest in band.
+      var pool = tier((s) => s.quality == '720p');
+      if (pool.isEmpty) {
+        pool = tier((s) => s.quality == '480p' || s.quality == 'SD');
+      }
+      if (pool.isEmpty) pool = list;
+      final minMb = isEpisode ? 100 : 400;
+      final maxMb = isEpisode ? 1500 : 3000;
+      final band = pool
+          .where((s) =>
+              s.sizeMb != null && s.sizeMb! >= minMb && s.sizeMb! <= maxMb)
+          .toList()
+        ..sort((a, b) => a.sizeMb!.compareTo(b.sizeMb!));
+      if (band.isNotEmpty) return band.first;
+      final sized = pool.where((s) => s.sizeMb != null).toList()
+        ..sort((a, b) => a.sizeMb!.compareTo(b.sizeMb!));
+      return sized.isNotEmpty ? sized.first : pool.first;
+    }
+
+    // high
+    var pool = tier((s) => s.quality == '1080p');
+    if (pool.isEmpty) pool = list;
+    final maxMb = isEpisode ? 4500 : 12000;
+    final minMb = isEpisode ? 350 : 1500;
+    final band = pool
+        .where(
+            (s) => s.sizeMb != null && s.sizeMb! >= minMb && s.sizeMb! <= maxMb)
+        .toList()
+      ..sort((a, b) => b.sizeMb!.compareTo(a.sizeMb!)); // largest in band
+    if (band.isNotEmpty) return band.first;
+    return pickBest(pool, isEpisode: isEpisode) ?? pool.first;
+  }
+
   static String _quality(String name, String title) {
     final all = '$name $title'.toLowerCase();
     if (all.contains('2160') || all.contains('4k')) return '4K';
@@ -302,6 +358,32 @@ class RdDeviceCode {
     required this.intervalSecs,
     required this.expiresInSecs,
   });
+}
+
+/// The user's download-size preference (Settings → Downloads). Stored in
+/// app_settings as `download_quality`; medium is the default.
+enum DownloadQuality {
+  low,
+  medium,
+  high;
+
+  static DownloadQuality parse(String? raw) => switch (raw) {
+        'low' => DownloadQuality.low,
+        'high' => DownloadQuality.high,
+        _ => DownloadQuality.medium,
+      };
+
+  String get label => switch (this) {
+        DownloadQuality.low => 'Low',
+        DownloadQuality.medium => 'Medium',
+        DownloadQuality.high => 'High',
+      };
+
+  String get hint => switch (this) {
+        DownloadQuality.low => 'Smallest files — 720p, quick to fetch',
+        DownloadQuality.medium => 'Compact 1080p — the sweet spot',
+        DownloadQuality.high => 'Best 1080p available — biggest files',
+      };
 }
 
 /// One playable debrid stream option.

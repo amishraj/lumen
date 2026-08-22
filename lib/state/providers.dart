@@ -28,6 +28,24 @@ final playlistsProvider = FutureProvider<List<Playlist>>((ref) async {
   return repo.playlists();
 });
 
+/// Whether this setup has any REAL IPTV source. False for the debrid-only
+/// placeholder ([kDebridSentinelUrl]) that Add Source creates so the rest of
+/// the app has a source id to key on.
+///
+/// This is the "Debrid first, IPTV second" switch: when false, everything
+/// IPTV-flavoured — the Live and Sports tabs, the Live Now rail, the library
+/// sample rows — is not merely empty but *absent*, and none of its providers
+/// are ever subscribed. A debrid-only account pays zero IPTV cost.
+///
+/// Defaults to true only while the playlist list is still loading, which the
+/// boot router already waits out before showing the shell — so the shell
+/// never actually sees the placeholder value and tabs never flicker.
+final hasIptvProvider = Provider<bool>((ref) {
+  final lists = ref.watch(playlistsProvider).valueOrNull;
+  if (lists == null) return true;
+  return lists.any((p) => !isDebridSentinel(p));
+});
+
 /// Currently selected source + content kind (live / movie / series).
 final activePlaylistProvider = StateProvider<Playlist?>((ref) => null);
 final selectedKindProvider =
