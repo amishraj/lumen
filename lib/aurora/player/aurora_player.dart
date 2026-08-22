@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
@@ -16,6 +15,7 @@ import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/trakt_service.dart';
 import '../../state/live_quality.dart';
 import '../../state/downloads.dart';
+import '../../state/pip_settings.dart';
 import '../../state/playback_engine.dart';
 import '../../state/providers.dart';
 import '../../state/sync_providers.dart';
@@ -187,17 +187,19 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
   /// can even reach, ended up on the TV. See [DeviceClass].
   bool _phoneUi(BuildContext context) => DeviceClass.isHandheld;
 
-  /// Miniplayer eligibility. Needs the GlobalKey [pushAuroraPlayer] attaches
-  /// (a keyless screen cannot be reparented with its state), and is a
-  /// pointer-first feature: macOS and iOS per the product ask, never TV.
+  /// Miniplayer eligibility, minus the user's switch (read in [build], where
+  /// watching a provider is legal — `_Chrome` is a separate widget, and
+  /// `ref.watch` from inside a descendant's build registers the dependency on
+  /// the wrong element).
+  ///
+  /// Needs the GlobalKey [pushAuroraPlayer] attaches: a keyless screen cannot
+  /// be reparented, and reparenting is what keeps playback alive.
   bool get _canMinimize =>
-      (Platform.isMacOS || Platform.isIOS) &&
-      !DeviceClass.isTv &&
-      widget.key is GlobalKey;
+      pipPlatformSupported && widget.key is GlobalKey;
 
   void _minimize() {
     if (!_canMinimize) return;
-    minimizeAuroraPlayer(ref, context, widget);
+    unawaited(minimizeAuroraPlayer(ref, context, widget));
   }
 
   /// Notifier, not setState: a drag fires dozens of updates a second and only
@@ -1030,23 +1032,19 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     super.dispose();
   }
 
-  /// The floating-card face: the video, a scrim with pause/close, a progress
-  /// hairline, and tap-anywhere-else to expand. Deliberately free of focus
-  /// nodes, PopScope and panels — the card is a pointer surface.
+  /// The floating-card face: just the picture, a buffering hint and a progress
+  /// hairline. Every control — big centre play/pause, expand, close, drag,
+  /// resize — belongs to the card itself ([_MiniCard]), which owns the hover
+  /// state and, crucially, the layer order that keeps clicks off the drag
+  /// surface. Two sets of buttons here would fight over the same pixels.
   Widget _buildMini(BuildContext context) {
-    final frac = _lastDurMs > 0 ? (_lastPosMs / _lastDurMs).clamp(0.0, 1.0) : null;
+    final frac =
+        _lastDurMs > 0 ? (_lastPosMs / _lastDurMs).clamp(0.0, 1.0) : null;
     return Stack(fit: StackFit.expand, children: [
       Video(
         controller: _controller,
         controls: NoVideoControls,
         fit: BoxFit.cover,
-      ),
-      // Tap = expand. Under the buttons so they win their own hits.
-      Positioned.fill(
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () => expandMiniPlayer(ref),
-        ),
       ),
       if (_buffering)
         const Center(
@@ -1056,40 +1054,6 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
               child: CircularProgressIndicator(
                   strokeWidth: 2, color: Colors.white)),
         ),
-      // Top scrim + controls.
-      Positioned(
-        top: 0,
-        left: 0,
-        right: 0,
-        child: DecoratedBox(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0x99000000), Color(0x00000000)],
-            ),
-          ),
-          child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            IconButton(
-              iconSize: 20,
-              color: Colors.white,
-              tooltip: _playing ? 'Pause' : 'Play',
-              icon: Icon(_playing
-                  ? Icons.pause_rounded
-                  : Icons.play_arrow_rounded),
-              onPressed: () => _player.playOrPause(),
-            ),
-            IconButton(
-              iconSize: 20,
-              color: Colors.white,
-              tooltip: 'Close',
-              icon: const Icon(Icons.close_rounded),
-              onPressed: () => closeMiniPlayer(ref),
-            ),
-          ]),
-        ),
-      ),
-      // Progress hairline (never for live).
       if (frac != null && !_isLive)
         Positioned(
           left: 0,
@@ -1453,6 +1417,8 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     final pausedPinned = !_playing && !_isLive && _error == null;
 
     final phone = _phoneUi(context);
+    final canMinimize =
+        _canMinimize && (ref.watch(pipEnabledProvider).valueOrNull ?? false);
 
     return PopScope(
       canPop: !_locked && !panelOpen && (!_controlsVisible || pausedPinned),
@@ -1540,6 +1506,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
                         rdOn: rdOn,
                         spinner: showSpinner,
                         phone: phone,
+                        canMinimize: canMinimize,
                         state: this,
                       ),
                     ),
@@ -1779,6 +1746,7 @@ class _Chrome extends StatelessWidget {
     required this.rdOn,
     required this.spinner,
     required this.phone,
+    required this.canMinimize,
     required this.state,
   });
 
@@ -1788,6 +1756,9 @@ class _Chrome extends StatelessWidget {
 
   /// Touch phone layout — gates the screen-lock action.
   final bool phone;
+
+  /// Platform supports the miniplayer AND the user has it switched on.
+  final bool canMinimize;
   final _AuroraPlayerScreenState state;
 
   @override
@@ -1878,7 +1849,7 @@ class _Chrome extends StatelessWidget {
   List<Widget> _actions() {
     const gap = SizedBox(width: 8);
     return [
-      if (state._canMinimize) ...[
+      if (canMinimize) ...[
         AuroraIconButton(
           icon: Icons.picture_in_picture_alt_rounded,
           tooltip: 'Miniplayer',
