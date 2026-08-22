@@ -11,7 +11,6 @@ import '../state/providers.dart';
 import '../shared/title_utils.dart';
 import 'aurora_theme.dart';
 import 'player/aurora_player.dart';
-import 'player/mini_player.dart';
 
 /// How a title should be played.
 enum PlayPreference {
@@ -101,16 +100,13 @@ class AuroraPlayback {
           .read(downloadManagerProvider.notifier)
           .playablePath(movieProgressKey(title));
       if (path != null && context.mounted) {
-        final route = pushAuroraPlayer(
-          context,
-          ref,
-          (k) => AuroraPlayerScreen(
-            key: k,
+        final route = Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => AuroraPlayerScreen(
             item: item.copyWith(url: path),
             resumeFraction: resumeFraction,
             playContext: AuroraPlayContext(title: title),
           ),
-        );
+        ));
         route.then((_) {
           try {
             ref.invalidate(continueWatchingProvider);
@@ -200,11 +196,8 @@ class AuroraPlayback {
     // moment the player is popped (mirrors openAuroraItem's series/live
     // refresh) — otherwise the watched checkmark on posters/cards only
     // updated once the Detail screen *also* closed, not right after playback.
-    final route = pushAuroraPlayer(
-      context,
-      ref,
-      (k) => AuroraPlayerScreen(
-        key: k,
+    final route = Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => AuroraPlayerScreen(
         item: item.copyWith(url: playUrl),
         resumeFraction: resumeFraction,
         playContext: AuroraPlayContext(
@@ -214,7 +207,7 @@ class AuroraPlayback {
           rememberedUrl: fromRemembered,
         ),
       ),
-    );
+    ));
     route.then((_) {
       try {
         ref.invalidate(continueWatchingProvider);

@@ -15,7 +15,6 @@ import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/trakt_service.dart';
 import '../../state/live_quality.dart';
 import '../../state/downloads.dart';
-import '../../state/pip_settings.dart';
 import '../../state/playback_engine.dart';
 import '../../state/providers.dart';
 import '../../state/sync_providers.dart';
@@ -29,7 +28,6 @@ import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_image.dart';
 import '../widgets/aurora_panel.dart';
 import '../widgets/aurora_source_sheet.dart';
-import 'mini_player.dart';
 
 /// Structured identity of what's playing (for scrobbling + Real-Debrid switch).
 /// [episodes] holds (season, episode) per queue index for series; [iptvUrl] is
@@ -186,21 +184,6 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
   /// That is how a lock button and a brightness rail, neither of which a remote
   /// can even reach, ended up on the TV. See [DeviceClass].
   bool _phoneUi(BuildContext context) => DeviceClass.isHandheld;
-
-  /// Miniplayer eligibility, minus the user's switch (read in [build], where
-  /// watching a provider is legal — `_Chrome` is a separate widget, and
-  /// `ref.watch` from inside a descendant's build registers the dependency on
-  /// the wrong element).
-  ///
-  /// Needs the GlobalKey [pushAuroraPlayer] attaches: a keyless screen cannot
-  /// be reparented, and reparenting is what keeps playback alive.
-  bool get _canMinimize =>
-      pipPlatformSupported && widget.key is GlobalKey;
-
-  void _minimize() {
-    if (!_canMinimize) return;
-    unawaited(minimizeAuroraPlayer(ref, context, widget));
-  }
 
   /// Notifier, not setState: a drag fires dozens of updates a second and only
   /// the rail may rebuild — never the whole player Stack.
@@ -1032,47 +1015,6 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     super.dispose();
   }
 
-  /// The floating-card face: just the picture, a buffering hint and a progress
-  /// hairline. Every control — big centre play/pause, expand, close, drag,
-  /// resize — belongs to the card itself ([_MiniCard]), which owns the hover
-  /// state and, crucially, the layer order that keeps clicks off the drag
-  /// surface. Two sets of buttons here would fight over the same pixels.
-  Widget _buildMini(BuildContext context) {
-    final frac =
-        _lastDurMs > 0 ? (_lastPosMs / _lastDurMs).clamp(0.0, 1.0) : null;
-    return Stack(fit: StackFit.expand, children: [
-      Video(
-        controller: _controller,
-        controls: NoVideoControls,
-        fit: BoxFit.cover,
-      ),
-      if (_buffering)
-        const Center(
-          child: SizedBox(
-              width: 22,
-              height: 22,
-              child: CircularProgressIndicator(
-                  strokeWidth: 2, color: Colors.white)),
-        ),
-      if (frac != null && !_isLive)
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: 0,
-          child: SizedBox(
-            height: 3,
-            child: Stack(children: [
-              Container(color: const Color(0x33FFFFFF)),
-              FractionallySizedBox(
-                widthFactor: frac,
-                child: Container(color: Aurora.accent),
-              ),
-            ]),
-          ),
-        ),
-    ]);
-  }
-
   // ---- Controls visibility -------------------------------------------------
 
   void _showControls({bool focusFirst = true}) {
@@ -1408,17 +1350,11 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
     final isFav = _current.id != null && favs.contains(_current.id);
     final rdOn = ref.watch(rdEnabledProvider).valueOrNull ?? false;
-    // Reparented into the floating card: wear the mini face. Everything else
-    // in this State — subscriptions, checkpoints, scrobbling — runs on.
-    if (MiniPlayerScope.of(context)) return _buildMini(context);
-
     final showSpinner = _buffering && !_reconnecting && _error == null;
     final panelOpen = _panel != _Panel.none;
     final pausedPinned = !_playing && !_isLive && _error == null;
 
     final phone = _phoneUi(context);
-    final canMinimize =
-        _canMinimize && (ref.watch(pipEnabledProvider).valueOrNull ?? false);
 
     return PopScope(
       canPop: !_locked && !panelOpen && (!_controlsVisible || pausedPinned),
@@ -1506,7 +1442,6 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
                         rdOn: rdOn,
                         spinner: showSpinner,
                         phone: phone,
-                        canMinimize: canMinimize,
                         state: this,
                       ),
                     ),
@@ -1746,7 +1681,6 @@ class _Chrome extends StatelessWidget {
     required this.rdOn,
     required this.spinner,
     required this.phone,
-    required this.canMinimize,
     required this.state,
   });
 
@@ -1756,9 +1690,6 @@ class _Chrome extends StatelessWidget {
 
   /// Touch phone layout — gates the screen-lock action.
   final bool phone;
-
-  /// Platform supports the miniplayer AND the user has it switched on.
-  final bool canMinimize;
   final _AuroraPlayerScreenState state;
 
   @override
@@ -1849,15 +1780,6 @@ class _Chrome extends StatelessWidget {
   List<Widget> _actions() {
     const gap = SizedBox(width: 8);
     return [
-      if (canMinimize) ...[
-        AuroraIconButton(
-          icon: Icons.picture_in_picture_alt_rounded,
-          tooltip: 'Miniplayer',
-          onActivity: state._resetHideTimer,
-          onPressed: state._minimize,
-        ),
-        gap,
-      ],
       if (phone) ...[
         AuroraIconButton(
           icon: Icons.lock_outline_rounded,

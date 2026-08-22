@@ -20,7 +20,6 @@ import '../widgets/aurora_badges.dart';
 import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_image.dart';
 import '../../state/downloads.dart';
-import '../player/mini_player.dart';
 
 /// Series page: cinematic header, a season selector, then large episode cards.
 ///
@@ -231,11 +230,8 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
   Future<void> _play(List<Episode> all, Episode ep) async {
     final queue = all.map(_toItem).toList();
     final index = all.indexOf(ep);
-    await pushAuroraPlayer(
-      context,
-      ref,
-      (k) => AuroraPlayerScreen(
-        key: k,
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (_) => AuroraPlayerScreen(
         item: queue[index < 0 ? 0 : index],
         queue: queue,
         startIndex: index < 0 ? 0 : index,
@@ -249,7 +245,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
           ],
         ),
       ),
-    );
+    ));
     // Refresh seen/continue marks after watching: the per-episode checkmarks
     // in this list (local state), plus the global providers that back the
     // show's own "watched" badge and Continue Watching/Recently Watched on

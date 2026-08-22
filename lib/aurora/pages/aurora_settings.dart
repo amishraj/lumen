@@ -14,9 +14,7 @@ import '../../shared/widgets/rd_connect_sheet.dart';
 import '../../shared/widgets/tv_text_field.dart';
 import '../aurora_focus.dart';
 import '../../main.dart' show bootFirstFrameMs;
-import '../../shared/pip_window.dart';
 import '../../state/downloads.dart';
-import '../../state/pip_settings.dart';
 import '../aurora_theme.dart';
 import '../screens/aurora_account.dart';
 import '../screens/aurora_downloads.dart';
@@ -202,10 +200,6 @@ class AuroraSettingsPage extends ConsumerWidget {
                   onTap: toggle,
                 );
               }),
-              if (pipPlatformSupported) ...[
-                const AuroraSectionHeader('Developer'),
-                _PipRows(),
-              ],
               const AuroraSectionHeader('About'),
               AuroraListRow(
                 icon: Icons.bolt_rounded,
@@ -271,59 +265,6 @@ class AuroraSettingsPage extends ConsumerWidget {
 /// Keyboard-safe key/token entry for the 10-foot UI: title + help at the top,
 /// the field just below (well clear of the docked on-screen keyboard), inside a
 /// scrollable so it auto-scrolls into view if anything would cover it.
-/// Picture-in-picture, behind a switch while it is being shaken out.
-///
-/// Two rows because the two platforms deliver different things and saying so
-/// beats a single toggle that quietly means something else per device.
-class _PipRows extends ConsumerWidget {
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final on = ref.watch(pipEnabledProvider).valueOrNull ?? false;
-    final floating = ref.watch(pipFloatWindowProvider).valueOrNull ?? false;
-    return Column(children: [
-      AuroraListRow(
-        icon: Icons.picture_in_picture_alt_rounded,
-        iconColor: on ? Aurora.accent : Aurora.textDim,
-        title: 'Picture-in-picture (beta)',
-        subtitle: on
-            ? 'Miniplayer button shown in the player'
-            : 'Off — the player has no miniplayer button',
-        onTap: () => setPipSetting(ref, kPipEnabledKey, !on),
-        trailing: Switch(
-          value: on,
-          onChanged: (v) => setPipSetting(ref, kPipEnabledKey, v),
-        ),
-      ),
-      if (on && PipWindow.supported)
-        AuroraListRow(
-          icon: Icons.flip_to_front_rounded,
-          iconColor: floating ? Aurora.accent : Aurora.textDim,
-          title: 'Float above other apps',
-          subtitle: floating
-              ? 'Shrinks the Lumen window into a floating panel that stays on '
-                  'top while you use other apps'
-              : 'Keeps the miniplayer inside the Lumen window',
-          onTap: () => setPipSetting(ref, kPipFloatWindowKey, !floating),
-          trailing: Switch(
-            value: floating,
-            onChanged: (v) => setPipSetting(ref, kPipFloatWindowKey, v),
-          ),
-        ),
-      if (on && !PipWindow.supported)
-        const Padding(
-          padding: EdgeInsets.fromLTRB(8, 4, 8, 0),
-          child: Text(
-            'On iOS the miniplayer works inside Lumen. Floating over other '
-            'apps needs system picture-in-picture, which requires an '
-            'AVPlayerLayer — Lumen renders video through libmpv, so there is '
-            'no such layer to hand over.',
-            style: TextStyle(color: Aurora.textFaint, fontSize: 12, height: 1.4),
-          ),
-        ),
-    ]);
-  }
-}
-
 /// One-line storage feedback for the settings row.
 String _downloadsSummary(WidgetRef ref) {
   final tasks = ref.watch(downloadManagerProvider);

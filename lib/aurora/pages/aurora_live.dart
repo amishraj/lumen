@@ -11,7 +11,6 @@ import '../widgets/aurora_image.dart';
 import '../widgets/aurora_search_field.dart';
 import '../../shared/smooth_scroll.dart';
 import '../aurora_navigation.dart';
-import '../player/mini_player.dart';
 
 const _kFavGroup = '★ Favorites';
 
@@ -814,16 +813,13 @@ class _ChannelRow extends ConsumerWidget {
       onActivate: () {
         pushFromTab(
             ref,
-            pushAuroraPlayer(
-              context,
-              ref,
-              (k) => AuroraPlayerScreen(
-                key: k,
+            Navigator.of(context).push(MaterialPageRoute(
+              builder: (_) => AuroraPlayerScreen(
                 item: item,
                 queue: List.of(queue),
                 startIndex: index,
               ),
-            ));
+            )));
       },
       builder: (context, focused) => Container(
         margin: const EdgeInsets.symmetric(vertical: 3),

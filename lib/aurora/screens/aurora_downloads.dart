@@ -8,7 +8,6 @@ import '../aurora_theme.dart';
 import '../widgets/aurora_buttons.dart';
 import '../aurora_navigation.dart';
 import '../player/aurora_player.dart';
-import '../player/mini_player.dart';
 
 /// Downloads: everything on this device, what it costs in storage, and the
 /// controls to manage it. The flight screen — it must be fully usable with no
@@ -222,11 +221,8 @@ class _TaskRow extends ConsumerWidget {
       );
       pushFromTab(
           ref,
-          pushAuroraPlayer(
-            context,
-            ref,
-            (k) => AuroraPlayerScreen(
-              key: k,
+          Navigator.of(context).push(MaterialPageRoute(
+            builder: (_) => AuroraPlayerScreen(
               item: item,
               queue: [item],
               playContext: AuroraPlayContext(
@@ -235,7 +231,7 @@ class _TaskRow extends ConsumerWidget {
                 episodes: [(t.season ?? 1, t.episode ?? 1)],
               ),
             ),
-          ));
+          )));
     } else {
       unawaitedPlayMovie(context, ref, t.title);
     }
