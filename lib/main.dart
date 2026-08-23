@@ -113,6 +113,11 @@ class LumenApp extends StatelessWidget {
   }
 }
 
+/// One-shot latch for the vault/account restore handoff — see the `restored`
+/// branch below. Process-scoped on purpose: a second attempt within the same
+/// launch can only ever produce the same answer.
+bool _restoreHandoffTried = false;
+
 /// Boot router: onboarding when no source exists, then the Aurora shell.
 class LumenRoot extends ConsumerWidget {
   const LumenRoot({super.key});
@@ -141,7 +146,15 @@ class LumenRoot extends ConsumerWidget {
             loading: () => const _Splash(),
             error: (_, __) => const OnboardingFlow(),
             data: (restored) {
-              if (restored) {
+              // The handoff is ONE re-read, not a retry loop. If a restore
+              // reports success and the playlists still come back empty, this
+              // used to invalidate → rebuild → invalidate at frame rate,
+              // behind a splash screen with no controls: a hard hang that
+              // looks exactly like a crash and drains the battery while it
+              // happens. One attempt, then fall through to a screen that has
+              // buttons on it and explains itself.
+              if (restored && !_restoreHandoffTried) {
+                _restoreHandoffTried = true;
                 WidgetsBinding.instance.addPostFrameCallback((_) {
                   ref.invalidate(playlistsProvider);
                 });

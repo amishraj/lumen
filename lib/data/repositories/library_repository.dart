@@ -34,6 +34,42 @@ class LibraryRepository {
           {SyncOrigin origin = SyncOrigin.local}) =>
       db.deletePlaylist(id, origin: origin);
 
+  /// Recreate the debrid-only placeholder source when the setup calls for one
+  /// but no source exists. Returns true when it added one.
+  ///
+  /// The placeholder ([kDebridSentinelUrl]) is deliberately **never synced** —
+  /// it carries no information, it only gives the rest of the app a source id
+  /// to key on. The consequence, unnoticed until someone actually did it: a
+  /// debrid-only user signing in on a NEW device pulled their Real-Debrid
+  /// token and every scrap of watch state, and still had zero playlists. The
+  /// boot router requires a playlist, so they sat on the welcome screen
+  /// forever, signed in, with nothing to press.
+  ///
+  /// The fix is to *derive* the placeholder rather than transport it: if the
+  /// account brought debrid credentials and there is no source, this setup is
+  /// by definition debrid-only, so recreate the marker locally. Idempotent and
+  /// safe to call on every pull.
+  Future<bool> ensureDebridPlaceholder() async {
+    if ((await playlists()).isNotEmpty) return false;
+    // The token is the real signal that this is a debrid setup; `rd_enabled`
+    // only gets a vote when it is an explicit opt-out. Reading it the other
+    // way round would leave someone stranded on the welcome screen because a
+    // flag they never touched had never been written.
+    final token = await getSetting('rd_token');
+    if (token == null || token.isEmpty) return false;
+    if (await getSetting('rd_enabled') == '0') return false;
+    await addPlaylist(
+      origin: SyncOrigin.system,
+      Playlist(
+        name: 'Real-Debrid',
+        kind: SourceKind.m3u,
+        url: kDebridSentinelUrl,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    return true;
+  }
+
   /// Full sync. Emits coarse progress so the UI can show a live status.
   Stream<SyncProgress> sync(Playlist pl) async* {
     if (pl.id == null) throw ArgumentError('playlist must be persisted first');

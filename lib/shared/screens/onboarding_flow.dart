@@ -11,6 +11,12 @@ import 'add_source_screen.dart';
 /// or set up manually. Signing in pulls `src` docs → playlists fill → the
 /// boot router leaves this screen on its own (same handoff shape the vault
 /// restore uses).
+///
+/// The one state that needs saying out loud is the handoff FAILING: an
+/// account can legitimately carry no source at all, and this screen used to
+/// look byte-for-byte identical before and after a successful sign-in. Being
+/// stuck on a welcome screen that never acknowledges you signed in reads as a
+/// hung app, not as "there was nothing to restore".
 class OnboardingFlow extends ConsumerWidget {
   const OnboardingFlow({super.key});
 
@@ -21,6 +27,9 @@ class OnboardingFlow extends ConsumerWidget {
     ref.listen(lumenSignedInProvider, (_, next) {
       if (next.valueOrNull == true) ref.invalidate(playlistsProvider);
     });
+    // If we are still on this screen while signed in, the account had no
+    // source to give us — say so, and point at the one thing left to do.
+    final signedIn = ref.watch(lumenSignedInProvider).valueOrNull ?? false;
     return Scaffold(
       backgroundColor: const Color(0xFF06070B),
       body: SafeArea(
@@ -44,35 +53,65 @@ class OnboardingFlow extends ConsumerWidget {
                             color: Colors.white)),
                   ),
                   const SizedBox(height: 10),
-                  const Text(
-                    'Welcome. Sign in and everything follows you —\n'
-                    'sources, keys, progress, favorites.',
+                  Text(
+                    signedIn
+                        ? "You're signed in, but this account has no source "
+                            'yet — add one and it syncs to every device.'
+                        : 'Welcome. Sign in and everything follows you —\n'
+                            'sources, keys, progress, favorites.',
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: Color(0xFF8B93A7), height: 1.5),
+                    style:
+                        const TextStyle(color: Color(0xFF8B93A7), height: 1.5),
                   ),
                   const SizedBox(height: 32),
-                  SizedBox(
-                    height: 54,
-                    child: FilledButton.icon(
-                      autofocus: true,
-                      icon: const Icon(Icons.person_rounded),
-                      label: const Text('Sign in to your Lumen account'),
-                      onPressed: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                              builder: (_) => const AuroraAccountScreen())),
+                  // Whichever step is actually next gets the primary button.
+                  if (signedIn) ...[
+                    SizedBox(
+                      height: 54,
+                      child: FilledButton.icon(
+                        autofocus: true,
+                        icon: const Icon(Icons.playlist_add_rounded),
+                        label: const Text('Add a source'),
+                        onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                                builder: (_) => const AddSourceScreen())),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    height: 54,
-                    child: OutlinedButton.icon(
-                      icon: const Icon(Icons.playlist_add_rounded),
-                      label: const Text('Set up manually'),
-                      onPressed: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                              builder: (_) => const AddSourceScreen())),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 54,
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.person_rounded),
+                        label: const Text('Account'),
+                        onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                                builder: (_) => const AuroraAccountScreen())),
+                      ),
                     ),
-                  ),
+                  ] else ...[
+                    SizedBox(
+                      height: 54,
+                      child: FilledButton.icon(
+                        autofocus: true,
+                        icon: const Icon(Icons.person_rounded),
+                        label: const Text('Sign in to your Lumen account'),
+                        onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                                builder: (_) => const AuroraAccountScreen())),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 54,
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.playlist_add_rounded),
+                        label: const Text('Set up manually'),
+                        onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                                builder: (_) => const AddSourceScreen())),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

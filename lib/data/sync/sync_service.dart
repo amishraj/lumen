@@ -195,6 +195,15 @@ class SyncService {
         await _setSyncState('last_sync_at', '${DateTime.now().millisecondsSinceEpoch}');
         more = d['more'] == true;
       }
+      // The account can only carry debrid credentials, never the debrid-only
+      // placeholder source (it is filtered out of every push — see the `src`
+      // loop above). So a fresh device signing in gets the token and no
+      // playlist, which the boot router reads as "not set up yet". Derive the
+      // placeholder from what did arrive.
+      if (await _repo.ensureDebridPlaceholder()) {
+        anyChange = true;
+        sourcesChanged = true;
+      }
       return anyChange;
     } catch (_) {
       return false; // offline — local state is already painted

@@ -229,5 +229,11 @@ final vaultRestoreProvider = FutureProvider<bool>((ref) async {
     await CredentialVault.instance.save(repo);
     return false;
   }
-  return CredentialVault.instance.restore(repo);
+  if (await CredentialVault.instance.restore(repo)) return true;
+  // Nothing in the vault, but the account may already have delivered debrid
+  // credentials in an earlier session. A debrid-only setup's placeholder
+  // source is never synced, so it has to be derived here or the boot router
+  // sits on the welcome screen forever. Returning true means the same thing
+  // it means above: playlists exist now, re-read them.
+  return repo.ensureDebridPlaceholder();
 });
