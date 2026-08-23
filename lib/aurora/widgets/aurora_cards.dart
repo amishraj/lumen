@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/models.dart';
+import '../../state/downloads.dart';
 import '../../state/providers.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
@@ -42,6 +43,12 @@ class AuroraPosterCard extends ConsumerWidget {
     final parts = item.kind == StreamKind.live
         ? TitleParts(item.name, null)
         : cleanTitle(item.name);
+    // "There's a copy of this on the device" — the minimal indicator that
+    // makes the always-prefer-the-download rule visible instead of magic. One
+    // shared set, so a shelf of posters costs a single subscription.
+    final downloaded = item.kind != StreamKind.live &&
+        hasOfflineCopy(ref.watch(downloadedTitleKeysProvider), item.name,
+            isShow: item.kind == StreamKind.series);
 
     return AuroraFocusable(
       autofocus: autofocus,
@@ -69,6 +76,7 @@ class AuroraPosterCard extends ConsumerWidget {
               // shows the check (saveProgress marks watched at ≥90%, so its
               // stored fraction would otherwise also paint a ~90% stripe —
               // never both), an unfinished one shows the progress stripe.
+              if (downloaded) const DownloadedBadge(),
               if (watched)
                 const SeenBadge()
               else if (fraction != null)
@@ -137,6 +145,9 @@ class AuroraWideCard extends ConsumerWidget {
         ? null
         : ref.watch(progressFractionsProvider).valueOrNull?[item.id];
     final parts = cleanTitle(item.name);
+    final downloaded = item.kind != StreamKind.live &&
+        hasOfflineCopy(ref.watch(downloadedTitleKeysProvider), item.name,
+            isShow: item.kind == StreamKind.series);
     // A finished item never offers "Resume" — watched wins over a stale
     // ≥90% resume point (see AuroraPosterCard).
     final resumable =
@@ -176,6 +187,14 @@ class AuroraWideCard extends ConsumerWidget {
               right: 11,
               bottom: 9,
               child: Row(children: [
+                // Inline rather than a corner badge: this card's corners are
+                // already spoken for (live, watched) and its bottom-left is
+                // the title line, so the marker rides with the title.
+                if (downloaded) ...[
+                  const Icon(Icons.download_done_rounded,
+                      size: 13, color: Aurora.good),
+                  const SizedBox(width: 5),
+                ],
                 Expanded(
                   child: Text(parts.title,
                       maxLines: 1,

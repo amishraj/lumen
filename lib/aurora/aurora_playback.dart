@@ -64,13 +64,18 @@ class AuroraPlayback {
   static Future<void> prefetch(WidgetRef ref, StreamItem item) async {
     if (item.kind == StreamKind.series) return;
     try {
+      final title = cleanTitle(item.name).title;
+      final key = movieProgressKey(title);
+      // Downloaded titles never stream, so warming a link for one is a
+      // Torrentio scrape whose result is guaranteed to go unused — and it
+      // would overwrite the remembered choice for a title that no longer has
+      // a network source.
+      if (ref.read(downloadManagerProvider.notifier).isReady(key)) return;
       final rdOn = await ref
           .read(rdEnabledProvider.future)
           .catchError((Object _) => false);
       if (!rdOn) return;
-      final title = cleanTitle(item.name).title;
       final repo = await ref.read(repositoryProvider.future);
-      final key = movieProgressKey(title);
       final existing = await repo.db.getStreamChoice(key);
       if (existing != null && existing.url.isNotEmpty) return; // already warm
       final imdb = await imdbIdForTitle(ref, title);

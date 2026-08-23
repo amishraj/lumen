@@ -467,6 +467,16 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
 
   /// Stable stream_choice key for queue index [i]: episodeKey for an
   /// identified episode, movieProgressKey for a movie, null otherwise.
+  /// True when the bytes on screen are coming off this device rather than a
+  /// network source. Cheap and honest: whatever url was actually handed to
+  /// libmpv, not what we intended to play.
+  bool get _playingLocalFile {
+    final url = _urlOverrides[_index] ?? _current.url;
+    if (url.isEmpty) return false;
+    final scheme = Uri.tryParse(url)?.scheme ?? '';
+    return scheme.isEmpty || scheme == 'file';
+  }
+
   String? _choiceKeyAt(int i) {
     if (i < 0 || i >= _queue.length) return null;
     final ctx = widget.playContext;
@@ -1758,14 +1768,27 @@ class _Chrome extends StatelessWidget {
                 ),
               ),
             ]),
-            if (sub != null && sub.isNotEmpty)
+            if ((sub != null && sub.isNotEmpty) || state._playingLocalFile)
               Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Text(sub,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 12.5, color: Aurora.textDim)),
+                padding: const EdgeInsets.only(top: 3),
+                child: Row(children: [
+                  if (sub != null && sub.isNotEmpty)
+                    Flexible(
+                      child: Text(sub,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12.5, color: Aurora.textDim)),
+                    ),
+                  // The rule is "a download always wins over a stream", which
+                  // is invisible by design — this is the one line that says
+                  // which source you actually got, without becoming a banner.
+                  if (state._playingLocalFile) ...[
+                    if (sub != null && sub.isNotEmpty)
+                      const SizedBox(width: 8),
+                    const OfflineChip(dense: true),
+                  ],
+                ]),
               ),
           ],
         ),

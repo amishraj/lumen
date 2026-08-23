@@ -8,7 +8,9 @@ import '../../data/repositories/library_repository.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/tmdb_service.dart';
 import '../../data/sources/trakt_service.dart';
+import '../../state/connectivity.dart';
 import '../../state/detail_bundle.dart';
+import '../../state/downloads.dart';
 import '../../state/providers.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
@@ -17,6 +19,7 @@ import '../aurora_playback.dart';
 import '../aurora_providers.dart';
 import '../aurora_theme.dart';
 import '../screens/aurora_continue.dart';
+import '../screens/aurora_downloads.dart';
 import '../widgets/aurora_badges.dart';
 import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_cards.dart';
@@ -215,7 +218,23 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
 
   @override
   Widget build(BuildContext context) {
-    final featured = ref.watch(featuredProvider).valueOrNull;
+    // Offline is a different product, not a degraded one. Every shelf below is
+    // network-derived, so with no connection the normal home is a screen of
+    // skeletons that never resolve — which is exactly what people were seeing.
+    // Hand over to a page built entirely from local files instead.
+    if (!ref.watch(isOnlineProvider) && downloadsSupported) {
+      return _OfflineHome(onRetry: () {
+        ref.read(isOnlineProvider.notifier).refresh();
+      });
+    }
+    // `valueOrNull` is null for BOTH "still loading" and "failed", and the
+    // shelves read null as "show skeletons". On a flaky or captive network
+    // that turned every failed row into a permanent shimmer. A failed row has
+    // no data and never will: it is empty, and an empty shelf removes itself.
+    List<T>? settled<T>(AsyncValue<List<T>> a) =>
+        a.hasError ? <T>[] : a.valueOrNull;
+
+    final featured = settled(ref.watch(featuredProvider));
     final posterW = Aurora.posterWidth(context);
     final wideW = Aurora.wideWidth(context);
     final liveW = wideW * 0.82;
@@ -224,14 +243,14 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
     final liveRow = liveW * 9 / 16 + 40;
 
     List<StreamItem>? v(ProviderListenable<AsyncValue<List<StreamItem>>> p) =>
-        ref.watch(p).valueOrNull;
+        settled(ref.watch(p));
 
     final genres =
-        (ref.watch(tmdbGenresProvider).valueOrNull ?? const <TmdbGenre>[])
+        (settled(ref.watch(tmdbGenresProvider)) ?? const <TmdbGenre>[])
             .take(3)
             .toList();
     final because = ref.watch(tmdbBecauseYouWatchedProvider).valueOrNull;
-    final watchlist = ref.watch(traktWatchlistProvider).valueOrNull;
+    final watchlist = settled(ref.watch(traktWatchlistProvider));
     final cwSplit = ref.watch(continueWatchingSplitProvider).valueOrNull;
     final cwOwn = cwSplit?.own;
     final cwExternal = cwSplit?.external;
@@ -320,6 +339,226 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
           ),
         ),
       ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Offline home
+// ---------------------------------------------------------------------------
+
+/// Home with no network: the downloaded library, and nothing that pretends to
+/// be more.
+///
+/// The whole point is that this is a *complete* screen rather than the normal
+/// home with the content missing — the user gets a straight answer ("you're
+/// offline, here is what plays"), their titles in the same rail language the
+/// rest of the app uses, and one control that re-checks the connection. The
+/// moment a probe succeeds this page swaps itself back out for the real home.
+class _OfflineHome extends ConsumerWidget {
+  const _OfflineHome({required this.onRetry});
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final lib = ref.watch(downloadLibraryProvider);
+    final posterW = Aurora.posterWidth(context);
+    final rowHeight = posterW * 1.5 + 56;
+
+    return AuroraRowScope(
+      child: ListView(
+        padding: EdgeInsets.only(
+            top: Aurora.topPad(context), bottom: Aurora.bottomPad(context) + 40),
+        children: [
+          _OfflineBillboard(lib: lib, onRetry: onRetry),
+          if (lib.movies.isNotEmpty)
+            _OfflineShelf(
+              title: 'Downloaded Movies',
+              rowHeight: rowHeight,
+              width: posterW,
+              tiles: [
+                for (final m in lib.movies)
+                  _OfflineTile(
+                    title: m.title,
+                    subtitle: formatBytes(m.receivedBytes),
+                    posterPath: m.posterPath,
+                    posterUrl: m.posterUrl,
+                    width: posterW,
+                    onTap: () => playDownloadedMovie(context, m),
+                  ),
+              ],
+            ),
+          if (lib.shows.isNotEmpty)
+            _OfflineShelf(
+              title: 'Downloaded Shows',
+              rowHeight: rowHeight,
+              width: posterW,
+              tiles: [
+                for (final sh in lib.shows)
+                  _OfflineTile(
+                    title: sh.title,
+                    subtitle:
+                        '${sh.readyCount} ${sh.readyCount == 1 ? 'episode' : 'episodes'}',
+                    posterPath: DownloadPaths.art(sh.poster),
+                    posterUrl: sh.posterUrl,
+                    width: posterW,
+                    onTap: () => Navigator.of(context).push(MaterialPageRoute(
+                        builder: (_) =>
+                            AuroraDownloadedShowScreen(showKey: sh.key))),
+                  ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _OfflineBillboard extends StatelessWidget {
+  const _OfflineBillboard({required this.lib, required this.onRetry});
+  final DownloadLibrary lib;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final margin = Aurora.margin(context);
+    final ready = lib.readyCount;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(margin, 18, margin, 4),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Row(children: [
+          Icon(Icons.wifi_off_rounded, size: 18, color: Aurora.textDim),
+          SizedBox(width: 8),
+          Eyebrow('OFFLINE'),
+        ]),
+        const SizedBox(height: 12),
+        Text(
+          ready == 0
+              ? 'No connection'
+              : '$ready ${ready == 1 ? 'title' : 'titles'} ready to watch',
+          style: const TextStyle(
+              fontSize: 27, fontWeight: FontWeight.w800, letterSpacing: -0.8),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          ready == 0
+              ? "You're offline, and nothing is saved on this device yet. "
+                  'Downloads have to be started while you have a connection.'
+              : 'Everything below plays straight from this device. '
+                  'The rest of Lumen comes back on its own when you reconnect.',
+          style: const TextStyle(
+              color: Aurora.textDim, height: 1.5, fontSize: 13.5),
+        ),
+        const SizedBox(height: 16),
+        Wrap(spacing: 10, runSpacing: 10, children: [
+          AuroraPillButton(
+            label: 'Check connection',
+            icon: Icons.refresh_rounded,
+            onPressed: onRetry,
+            autofocus: true,
+          ),
+          AuroraPillButton(
+            label: 'Manage downloads',
+            icon: Icons.download_rounded,
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => const AuroraDownloadsScreen())),
+          ),
+        ]),
+      ]),
+    );
+  }
+}
+
+class _OfflineShelf extends StatelessWidget {
+  const _OfflineShelf({
+    required this.title,
+    required this.tiles,
+    required this.rowHeight,
+    required this.width,
+  });
+  final String title;
+  final List<Widget> tiles;
+  final double rowHeight;
+  final double width;
+
+  @override
+  Widget build(BuildContext context) {
+    final margin = Aurora.margin(context);
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: EdgeInsets.fromLTRB(margin, 26, margin, 12),
+        child: Text(title, style: Aurora.shelfTitle),
+      ),
+      SizedBox(
+        height: rowHeight,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
+          padding: EdgeInsets.symmetric(horizontal: margin, vertical: 4),
+          itemCount: tiles.length,
+          separatorBuilder: (_, __) => const SizedBox(width: 14),
+          itemBuilder: (context, i) => tiles[i],
+        ),
+      ),
+    ]);
+  }
+}
+
+class _OfflineTile extends StatelessWidget {
+  const _OfflineTile({
+    required this.title,
+    required this.subtitle,
+    required this.posterPath,
+    required this.posterUrl,
+    required this.width,
+    required this.onTap,
+  });
+  final String title;
+  final String subtitle;
+  final String? posterPath;
+  final String? posterUrl;
+  final double width;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return AuroraFocusable(
+      onActivate: onTap,
+      radius: 12,
+      scale: 1.07,
+      builder: (context, focused) => SizedBox(
+        width: width,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Stack(children: [
+              AuroraOfflineImage(
+                filePath: posterPath,
+                fallbackUrl: posterUrl,
+                width: width,
+                height: width * 1.5,
+                fallbackText: title,
+              ),
+              const DownloadedBadge(),
+            ]),
+            const SizedBox(height: 7),
+            Text(title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: focused ? Aurora.text : Aurora.textDim)),
+            const SizedBox(height: 2),
+            Text(subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(fontSize: 11, color: Aurora.textFaint)),
+          ],
+        ),
       ),
     );
   }

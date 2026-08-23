@@ -56,7 +56,8 @@ class ImdbChip extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(mainAxisSize: MainAxisSize.min, children: [
       Container(
-        padding: EdgeInsets.symmetric(horizontal: large ? 6 : 4.5, vertical: 1.5),
+        padding:
+            EdgeInsets.symmetric(horizontal: large ? 6 : 4.5, vertical: 1.5),
         decoration: BoxDecoration(
           color: const Color(0xFFF5C518),
           borderRadius: BorderRadius.circular(4),
@@ -142,8 +143,8 @@ class LiveBadge extends StatelessWidget {
         Container(
           width: small ? 5 : 6,
           height: small ? 5 : 6,
-          decoration: const BoxDecoration(
-              color: Colors.white, shape: BoxShape.circle),
+          decoration:
+              const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
         ),
         SizedBox(width: small ? 4 : 5),
         Text('LIVE',
@@ -263,6 +264,69 @@ class CenterSeenBadge extends StatelessWidget {
         child:
             Icon(Icons.check_rounded, size: size * 0.58, color: Colors.white),
       ),
+    );
+  }
+}
+
+/// "Playable with the radio off" marker for artwork.
+///
+/// Sits bottom-left so it never collides with [SeenBadge] (top-right) or
+/// [IptvBadge] (top-left) — a downloaded, watched, library title shows all
+/// three at once and none of them overlap.
+class DownloadedBadge extends StatelessWidget {
+  const DownloadedBadge({super.key, this.small = false});
+  final bool small;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = small ? 16.0 : 19.0;
+    return Positioned(
+      left: 8,
+      bottom: 8,
+      child: Container(
+        width: d,
+        height: d,
+        decoration: BoxDecoration(
+          color: const Color(0xE6000000),
+          shape: BoxShape.circle,
+          border: Border.all(color: Aurora.good, width: 1.2),
+        ),
+        child: Icon(Icons.arrow_downward_rounded,
+            size: small ? 9 : 11, color: Aurora.good),
+      ),
+    );
+  }
+}
+
+/// Inline "this is the offline copy" chip — the minimal indicator shown while
+/// a downloaded file is playing, and on rows that have one. Says where the
+/// bytes are coming from without being a whole banner.
+class OfflineChip extends StatelessWidget {
+  const OfflineChip({super.key, this.label = 'Downloaded', this.dense = false});
+  final String label;
+  final bool dense;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: EdgeInsets.symmetric(
+          horizontal: dense ? 6 : 8, vertical: dense ? 2 : 3),
+      decoration: BoxDecoration(
+        color: const Color(0x2634D399),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: const Color(0x5934D399)),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(Icons.download_done_rounded,
+            size: dense ? 10 : 12, color: Aurora.good),
+        SizedBox(width: dense ? 3 : 5),
+        Text(label,
+            style: TextStyle(
+                fontSize: dense ? 9.5 : 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.3,
+                color: Aurora.good)),
+      ]),
     );
   }
 }

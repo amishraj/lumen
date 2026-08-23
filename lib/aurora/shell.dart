@@ -8,6 +8,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/sources/trakt_service.dart';
 import '../main.dart' show bootFirstFrameMs, bootStopwatch;
+import '../state/connectivity.dart';
+import '../state/downloads.dart';
 import '../state/providers.dart';
 import '../state/sync_providers.dart';
 import '../state/service_status.dart';
@@ -21,6 +23,7 @@ import 'pages/aurora_my_stuff.dart';
 import 'pages/aurora_search.dart';
 import 'pages/aurora_settings.dart';
 import 'pages/aurora_sports.dart';
+import 'screens/aurora_downloads.dart';
 import 'widgets/aurora_bottom_nav.dart';
 import '../data/models/models.dart';
 
@@ -38,6 +41,7 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
     with WidgetsBindingObserver {
   DateTime? _lastBack;
   bool _kickedOffSync = false;
+  bool _kickedOffPlaylistSync = false;
   DateTime _lastResumeSync = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// Compact (phone) only: true = the floating bottom bar is fully expanded
@@ -230,7 +234,12 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
     //         watched / watchlist) — cross-device progress lands seconds
     //         after open, not when a 6h cache TTL happens to lapse;
     //  ~6s    the once-a-WEEK playlist re-sync (no-op the other days).
-    if (active != null && !_kickedOffSync) {
+    // NB: deliberately NOT gated on `active`. The account pull and the Trakt
+    // pull have nothing to do with owning an IPTV playlist — only the
+    // playlist re-sync below does — and gating them on one meant a
+    // debrid-only phone whose sentinel source hadn't loaded yet spent the
+    // whole session with stale Trakt state.
+    if (!_kickedOffSync) {
       _kickedOffSync = true;
       Future.delayed(const Duration(seconds: 2), () async {
         if (!mounted) return;
@@ -262,11 +271,19 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
       });
       Future.delayed(const Duration(seconds: 6), () async {
         if (!mounted) return;
-        ref.read(syncControllerProvider.notifier).resync(active);
         try {
           final repo = await ref.read(repositoryProvider.future);
           await repo.db.pruneOrphanCaches();
         } catch (_) {/* housekeeping — never surfaces */}
+      });
+    }
+
+    // The playlist re-sync keeps its own gate: it needs a source, and this
+    // build may run before one has loaded.
+    if (active != null && !_kickedOffPlaylistSync) {
+      _kickedOffPlaylistSync = true;
+      Future.delayed(const Duration(seconds: 6), () {
+        if (mounted) ref.read(syncControllerProvider.notifier).resync(active);
       });
     }
 
@@ -339,6 +356,27 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
                   : _TopBar(selected: tab, onSelect: _select, nodes: _nodes),
             ),
           ),
+          // ---- Offline strip ----
+          // Home has its own full offline treatment, so the banner would be
+          // saying the same thing twice there. Everywhere else, this is the
+          // only thing telling the user why Browse/Search went quiet — and
+          // the one tap to the content that still works.
+          if (!ref.watch(isOnlineProvider) &&
+              downloadsSupported &&
+              tab != AuroraTab.home.index)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: SafeArea(
+                bottom: false,
+                child: Padding(
+                  padding: EdgeInsets.only(
+                      top: compact ? 56 : 92, left: 14, right: 14),
+                  child: const _OfflineStrip(),
+                ),
+              ),
+            ),
           if (compact)
             Positioned(
               left: 0,
@@ -825,6 +863,57 @@ class _LazyStackState extends State<_LazyStack>
         child: ExcludeFocus(
           excluding: i != _to,
           child: Opacity(opacity: opacity.clamp(0.0, 1.0), child: child),
+        ),
+      ),
+    );
+  }
+}
+
+
+/// "You're offline — here's what still plays." A status line and a shortcut,
+/// nothing more: it must never look like an error the user has to fix.
+class _OfflineStrip extends ConsumerWidget {
+  const _OfflineStrip();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final ready = ref.watch(downloadLibraryProvider).readyCount;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const AuroraDownloadsScreen())),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xF00D0F16),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Aurora.hairline),
+          ),
+          child: Row(children: [
+            const Icon(Icons.wifi_off_rounded, size: 16, color: Aurora.textDim),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                ready == 0
+                    ? "You're offline"
+                    : "You're offline — $ready ${ready == 1 ? 'title' : 'titles'} ready to watch",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 12.5, fontWeight: FontWeight.w600),
+              ),
+            ),
+            const SizedBox(width: 8),
+            const Text('Downloads',
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: Aurora.accent)),
+            const Icon(Icons.chevron_right_rounded,
+                size: 16, color: Aurora.accent),
+          ]),
         ),
       ),
     );

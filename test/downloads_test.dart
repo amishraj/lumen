@@ -6,7 +6,9 @@ import 'package:lumen/data/sources/realdebrid_service.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 /// Downloads: the quality tiers must pick the file the label promises, and the
-/// v6 table must round-trip the lifecycle the manager depends on.
+/// v7 table must round-trip the lifecycle the manager depends on — and must
+/// never hand back an absolute path, which is what made downloads vanish on
+/// every iOS app update.
 void main() {
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
@@ -98,7 +100,7 @@ void main() {
         title: 'Heat',
         kind: 'movie',
         url: 'http://x/heat.mkv',
-        path: '/tmp/heat.mkv',
+        file: 'movie_heat.mkv',
         status: 'queued',
         quality: '1080p · Medium',
       );
@@ -124,7 +126,7 @@ void main() {
           season: 1,
           episode: 1,
           url: 'http://x/$i',
-          path: '/tmp/bb.mkv',
+          file: 'breakingbad_s1e1.mkv',
           status: 'queued',
         );
       }
@@ -135,13 +137,49 @@ void main() {
       expect(all.first['received_bytes'], 0);
     });
 
+    test('v7 columns exist and the offline metadata round-trips', () async {
+      await app.downloadUpsert(
+        key: 'severance|s1e4',
+        title: 'S1 E4 · The You You Are',
+        showTitle: 'Severance',
+        kind: 'episode',
+        season: 1,
+        episode: 4,
+        url: 'http://x/e4.mkv',
+        file: 'severance_s1e4.mkv',
+        status: 'queued',
+        showKey: 'severance',
+        episodeTitle: 'The You You Are',
+        year: '2022',
+        posterUrl: 'http://img/severance.jpg',
+        overview: 'Mark leads his team.',
+        runtimeSecs: 2400,
+      );
+      var row = (await app.downloadByKey('severance|s1e4'))!;
+      expect(row['file'], 'severance_s1e4.mkv');
+      expect(row['show_key'], 'severance');
+      expect(row['episode_title'], 'The You You Are');
+      expect(row['year'], '2022');
+      expect(row['poster_url'], 'http://img/severance.jpg');
+      expect(row['runtime_secs'], 2400);
+      // Nothing container-scoped is ever persisted — that is the whole point
+      // of v7. `path` mirrors `file` for diagnostics only.
+      expect('${row['path']}'.contains('/'), isFalse);
+
+      // Artwork lands after the row, once the poster has been fetched.
+      expect(row['poster'], isNull);
+      await app.downloadPoster('severance|s1e4', 'severance_s1e4.jpg');
+      row = (await app.downloadByKey('severance|s1e4'))!;
+      expect(row['poster'], 'severance_s1e4.jpg');
+    });
+
     test('delete removes the row and the byte count', () async {
       await app.downloadUpsert(
           key: 'movie:x',
           title: 'X',
           kind: 'movie',
           url: 'u',
-          path: 'p',
+          file: 'movie_x.mkv',
           status: 'queued');
       await app.downloadProgress('movie:x', receivedBytes: 42);
       await app.downloadDelete('movie:x');

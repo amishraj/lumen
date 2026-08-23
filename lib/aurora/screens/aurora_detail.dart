@@ -85,7 +85,7 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
         final messenger = ScaffoldMessenger.of(context);
         switch (t?.status) {
           case null:
-            final msg = await startMovieDownload(ref, item);
+            final msg = await startMovieDownload(ref, item, meta: _meta());
             messenger.showSnackBar(SnackBar(
                 backgroundColor: Aurora.bgRaised,
                 content:
@@ -103,6 +103,29 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
             await ref.read(downloadManagerProvider.notifier).pause(t!.key);
         }
       },
+    );
+  }
+
+  /// What the offline library needs to render this title with no network:
+  /// poster, year, a short synopsis and a runtime. Read from the detail
+  /// bundle this page already has open — a download never costs an extra
+  /// lookup, and if the bundle hasn't landed yet the item's own artwork
+  /// still gets saved.
+  DownloadMeta _meta() {
+    final bundle = ref.read(detailBundleProvider(
+        (title: item.name, isShow: item.kind == StreamKind.series)));
+    final omdb = bundle.valueOrNull?.omdb;
+    final tmdb = bundle.valueOrNull?.tmdb;
+    final release = tmdb?.releaseDate;
+    return DownloadMeta(
+      posterUrl: tmdb?.poster ?? omdb?.poster ?? item.logo,
+      year: omdb?.year ??
+          (release != null && release.length >= 4
+              ? release.substring(0, 4)
+              : null),
+      overview: tmdb?.overview ?? omdb?.plot,
+      runtimeSecs:
+          tmdb?.runtimeMins != null ? tmdb!.runtimeMins! * 60 : null,
     );
   }
 

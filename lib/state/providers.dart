@@ -1068,6 +1068,7 @@ final seekPreviewsProvider = FutureProvider<bool>((ref) async {
 void refreshTraktData(WidgetRef ref) {
   ref.invalidate(traktConnectedProvider);
   ref.invalidate(traktUsernameProvider);
+  ref.invalidate(traktNeedsReconnectProvider);
   ref.invalidate(traktWatchlistProvider);
   ref.invalidate(traktListsProvider);
   ref.invalidate(featuredProvider);

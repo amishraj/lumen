@@ -10,6 +10,7 @@ import '../screens/aurora_continue.dart';
 import '../widgets/aurora_cards.dart';
 import '../widgets/aurora_shelf.dart';
 import '../widgets/aurora_up_to_nav.dart';
+import '../../state/connectivity.dart';
 import '../../state/downloads.dart';
 import '../screens/aurora_downloads.dart';
 import '../widgets/aurora_buttons.dart';
@@ -172,17 +173,43 @@ class AuroraMyStuffPage extends ConsumerWidget {
 class _DownloadsEntry extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final tasks = ref.watch(downloadManagerProvider);
-    final used = tasks.fold<int>(0, (s, t) => s + t.receivedBytes);
+    final lib = ref.watch(downloadLibraryProvider);
+    final online = ref.watch(isOnlineProvider);
+    final downloading = lib.pending
+        .where((t) =>
+            t.status == DownloadStatus.active ||
+            t.status == DownloadStatus.queued)
+        .length;
+
+    // The subtitle says the most useful true thing for the moment: what's
+    // still coming in while something is downloading, what plays right now
+    // when there's no network, and the storage cost otherwise.
+    final String subtitle;
+    if (downloading > 0) {
+      subtitle = '$downloading downloading · ${formatBytes(lib.usedBytes)}';
+    } else if (!online && lib.hasReady) {
+      subtitle =
+          "Offline — ${lib.readyCount} ${lib.readyCount == 1 ? 'title' : 'titles'} ready to watch";
+    } else if (lib.isEmpty) {
+      subtitle = 'Save movies & episodes to watch offline';
+    } else {
+      final movies = lib.movies.length;
+      final shows = lib.shows.length;
+      final parts = [
+        if (movies > 0) '$movies ${movies == 1 ? 'movie' : 'movies'}',
+        if (shows > 0) '$shows ${shows == 1 ? 'show' : 'shows'}',
+      ];
+      subtitle =
+          '${parts.isEmpty ? 'In progress' : parts.join(' · ')} · ${formatBytes(lib.usedBytes)}';
+    }
+
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 560),
       child: AuroraListRow(
-        icon: Icons.download_rounded,
-        iconColor: Aurora.accent,
+        icon: online ? Icons.download_rounded : Icons.wifi_off_rounded,
+        iconColor: online ? Aurora.accent : Aurora.good,
         title: 'Downloads',
-        subtitle: tasks.isEmpty
-            ? 'Save movies & episodes to watch offline'
-            : '${tasks.length} ${tasks.length == 1 ? 'title' : 'titles'} · ${formatBytes(used)} on this device',
+        subtitle: subtitle,
         onTap: () => Navigator.of(context).push(MaterialPageRoute(
             builder: (_) => const AuroraDownloadsScreen())),
       ),

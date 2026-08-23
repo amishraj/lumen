@@ -52,7 +52,7 @@ class AppDatabase {
         p.join((await getApplicationSupportDirectory()).path, 'lumen.db');
     final db = await openDatabase(
       path,
-      version: 6,
+      version: 7,
       // Forward-compat: a future schema version must not brick this binary.
       // With onDowngrade unset, sqflite treats opening a NEWER db as an error,
       // so rolling back an APK after a schema bump would make the app
@@ -74,6 +74,7 @@ class AppDatabase {
         await _createV4(db);
         await _createV5(db);
         await _createV6(db);
+        await _createV7(db);
       },
       onUpgrade: (db, from, to) async {
         if (from < 2) await _createV2(db);
@@ -81,6 +82,7 @@ class AppDatabase {
         if (from < 4) await _createV4(db);
         if (from < 5) await _createV5(db);
         if (from < 6) await _createV6(db);
+        if (from < 7) await _createV7(db);
       },
     );
     // The v5 backfill runs OUTSIDE onUpgrade, gated on a marker: if it
@@ -371,6 +373,68 @@ class AppDatabase {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       )""");
+  }
+
+  /// v7: downloads survive an app update, and carry enough metadata to render
+  /// the offline library with the network switched off.
+  ///
+  /// Two problems, one migration:
+  ///
+  /// 1. **`path` was absolute.** On iOS the app's data container is a UUID
+  ///    directory that the OS reassigns on every update/reinstall, so every
+  ///    stored path became a dead path the moment the user updated the app.
+  ///    `playablePath` then found no file, concluded the download was gone and
+  ///    *deleted the row* — the whole offline library silently evaporated on
+  ///    update, and Delete could never reclaim the (still very real) bytes.
+  ///    `file` holds a bare name relative to the downloads directory, resolved
+  ///    against a freshly-queried container at every use. `path` stays for
+  ///    diagnostics only; nothing reads it.
+  ///
+  /// 2. **Nothing but a title was stored.** The offline screen could not
+  ///    group, sort or illustrate anything without going back to the network —
+  ///    on the one screen defined by not having a network. These columns are
+  ///    the bare minimum to render a library: identity for grouping
+  ///    (`show_key`), a locally-saved poster (`poster`), and the few strings a
+  ///    row shows (`year`, `episode_title`, `overview`, `runtime_secs`).
+  static Future<void> _createV7(Database db) async {
+    Future<void> add(String col, String decl) async {
+      try {
+        await db.execute('ALTER TABLE downloads ADD COLUMN $col $decl');
+      } catch (_) {/* already present — re-entrant by design */}
+    }
+
+    await add('file', 'TEXT');
+    await add('poster', 'TEXT'); // relative name under <downloads>/art
+    await add('poster_url', 'TEXT'); // remote original, for re-fetch online
+    await add('year', 'TEXT');
+    await add('episode_title', 'TEXT');
+    await add('show_key', 'TEXT'); // titleKey of the show — the grouping key
+    await add('overview', 'TEXT');
+    await add('runtime_secs', 'INTEGER');
+
+    // Backfill `file` from the basename of the old absolute path. Rows written
+    // before v7 keep playing IF the container has not moved, and start being
+    // relocation-proof from here on.
+    try {
+      final rows = await db.query('downloads', columns: ['key', 'path']);
+      final batch = db.batch();
+      for (final r in rows) {
+        final path = '${r['path'] ?? ''}';
+        if (path.isEmpty) continue;
+        final name = path.split('/').last;
+        if (name.isEmpty) continue;
+        batch.rawUpdate('UPDATE downloads SET file=? WHERE key=? AND file IS NULL',
+            [name, r['key']]);
+      }
+      await batch.commit(noResult: true, continueOnError: true);
+    } catch (_) {/* a fresh install has no rows to fold */}
+
+    // Grouping reads "every episode of this show" constantly; one index keeps
+    // the offline screen a single scan instead of a table sort per show.
+    try {
+      await db.execute(
+          'CREATE INDEX IF NOT EXISTS idx_downloads_show ON downloads(show_key)');
+    } catch (_) {}
   }
 
   /// The v5 data fold. Merge decisions run in Dart through [mergeWatch] — the
@@ -1853,9 +1917,15 @@ class AppDatabase {
     int? season,
     int? episode,
     required String url,
-    required String path,
+    required String file,
     required String status,
     String? quality,
+    String? showKey,
+    String? episodeTitle,
+    String? year,
+    String? posterUrl,
+    String? overview,
+    int? runtimeSecs,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     await db.insert(
@@ -1868,17 +1938,33 @@ class AppDatabase {
         'season': season,
         'episode': episode,
         'url': url,
-        'path': path,
+        // Relative name only — see [_createV7]. `path` is diagnostic.
+        'file': file,
+        'path': file,
         'total_bytes': null,
         'received_bytes': 0,
         'status': status,
         'error': null,
         'quality': quality,
+        'show_key': showKey,
+        'episode_title': episodeTitle,
+        'year': year,
+        'poster_url': posterUrl,
+        'overview': overview,
+        'runtime_secs': runtimeSecs,
         'created_at': now,
         'updated_at': now,
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  /// Record the locally-saved poster for a row (relative name under
+  /// `<downloads>/art`). Written after the artwork lands, so a slow or failed
+  /// poster fetch never delays the video bytes.
+  Future<void> downloadPoster(String key, String poster) async {
+    await db.update('downloads', {'poster': poster},
+        where: 'key=?', whereArgs: [key]);
   }
 
   Future<List<Map<String, Object?>>> downloadsAll() =>

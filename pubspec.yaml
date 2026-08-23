@@ -1,7 +1,7 @@
 name: lumen
 description: "Lumen — a buttery-smooth personal IPTV player for Android, Google TV, iOS & macOS."
 publish_to: "none"
-version: 2.1.2+82
+version: 2.2.0+83
 
 environment:
   sdk: ">=3.4.0 <4.0.0"

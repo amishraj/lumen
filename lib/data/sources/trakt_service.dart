@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../repositories/library_repository.dart';
@@ -68,6 +68,14 @@ class TraktService {
     responseType: ResponseType.plain,
     validateStatus: (s) => s != null && s < 500,
   ));
+
+  /// Test seam: swap the transport so a test can drive real request/response
+  /// sequences (a 401 storm, a rotated refresh token, the Worker's own auth
+  /// failure) through the actual retry logic rather than a re-implementation
+  /// of it. See `test/trakt_refresh_test.dart`.
+  @visibleForTesting
+  set debugHttpAdapter(HttpClientAdapter adapter) =>
+      _dio.httpClientAdapter = adapter;
 
   /// Decode a Trakt response body, or null when it is not JSON (an HTML block
   /// page, a bare "Forbidden", an empty body). Never throws.
@@ -187,6 +195,7 @@ class TraktService {
     await _repo.setSetting('trakt_access_token', null);
     await _repo.setSetting('trakt_refresh_token', null);
     await _repo.setSetting('trakt_username', null);
+    await _setNeedsReconnect(false);
     await _clearCaches();
   }
 
@@ -274,6 +283,7 @@ class TraktService {
         final d = _json(res);
         await _repo.setSetting('trakt_access_token', d['access_token']);
         await _repo.setSetting('trakt_refresh_token', d['refresh_token']);
+        await _setNeedsReconnect(false);
         await _clearCaches(); // fresh account — drop any prior snapshots
         await _fetchUsername();
         return true;
@@ -300,11 +310,87 @@ class TraktService {
     };
   }
 
-  /// Exchange the saved refresh token for a fresh access token. Trakt access
-  /// tokens expire (3 months), and without this every authenticated call
-  /// silently 401s and returns nothing — which reads as "all my Trakt content
-  /// disappeared". Returns true if a new token was obtained.
-  Future<bool> _refreshToken() async {
+  /// Set when a refresh exchange came back "no" from Trakt itself. Purely
+  /// advisory: the tokens stay put, so a device that is merely holding a
+  /// rotated-away copy heals on the next sync pull instead of losing the
+  /// account. Cleared by any successful refresh or authenticated read.
+  static const _needsReconnectKey = 'trakt_needs_reconnect';
+
+  /// In-memory mirror of [_needsReconnectKey]. Every authenticated read
+  /// clears the flag on success, and a home refresh is a dozen of those —
+  /// none of which should cost a settings round trip once the answer is
+  /// known. Nothing else writes the key (it is device-local, deliberately
+  /// outside kSyncedSettings), so the mirror cannot go stale.
+  bool? _needsReconnectMemo;
+
+  /// True when the last refresh was refused by Trakt and no authenticated
+  /// call has succeeded since — i.e. "reconnect" is worth offering, but
+  /// nothing has been thrown away yet.
+  Future<bool> needsReconnect() async =>
+      _needsReconnectMemo ??=
+          ((await _repo.getSetting(_needsReconnectKey)) ?? '').isNotEmpty;
+
+  Future<void> _setNeedsReconnect(bool value) async {
+    if (_needsReconnectMemo == value) return;
+    final was = await needsReconnect();
+    _needsReconnectMemo = value;
+    if (was != value) {
+      await _repo.setSetting(_needsReconnectKey, value ? '1' : null);
+    }
+  }
+
+  /// The single in-flight refresh exchange, if one is running. See
+  /// [_refreshToken] for why this must exist.
+  Future<bool>? _refreshInFlight;
+
+  /// Bring the access token up to date after a 401, and say whether the caller
+  /// should retry.
+  ///
+  /// Trakt **rotates** the refresh token on every exchange: the one you send
+  /// is dead the moment a new pair comes back. Two things follow, and the app
+  /// got both wrong.
+  ///
+  /// 1. *Concurrent* refreshes cannot each do their own exchange.
+  ///    [refreshHomeSnapshots] fires four reads at once and the diagnostics
+  ///    run fires six; with an expired access token every one of them 401s in
+  ///    the same tick, and every one of them used to POST the same refresh
+  ///    token. The first won, the rest were told "invalid" — and the old code
+  ///    read that as "the account is dead" and wiped the credentials the
+  ///    winner had just written. So the run that was supposed to REPAIR the
+  ///    connection is what broke it. Hence the single-flight future, plus the
+  ///    [usedToken] check that lets a straggler simply retry with whatever is
+  ///    stored now rather than exchanging again.
+  ///
+  /// 2. A refusal is not proof of revocation, so nothing is deleted here. The
+  ///    Trakt tokens are in [kSyncedSettings]: if the TV refreshed an hour
+  ///    ago, this phone's copy is stale until the next pull, and `disconnect()`
+  ///    would have written a *tombstone* that LWW-propagates — one stale phone
+  ///    signing every other device out of Trakt. It sets [_needsReconnectKey]
+  ///    instead and leaves the tokens alone.
+  Future<bool> _refreshToken({String? usedToken}) async {
+    // Someone already replaced the token this request was signed with — a
+    // sibling request's exchange, or a pull from another device. Nothing to
+    // exchange; retry with what is stored now.
+    if (usedToken != null && usedToken.isNotEmpty) {
+      final current = await token();
+      if (current != null && current.isNotEmpty && current != usedToken) {
+        return true;
+      }
+    }
+    final inFlight = _refreshInFlight;
+    if (inFlight != null) return inFlight;
+    final task = _exchangeRefreshToken();
+    _refreshInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (identical(_refreshInFlight, task)) _refreshInFlight = null;
+    }
+  }
+
+  /// The refresh exchange itself. Never call directly — go through
+  /// [_refreshToken] so concurrent callers share one exchange.
+  Future<bool> _exchangeRefreshToken() async {
     final refresh = await _repo.getSetting('trakt_refresh_token');
     if (refresh == null || refresh.isEmpty) return false;
     final proxy = await _oauthProxyBase();
@@ -337,31 +423,62 @@ class TraktService {
       }
       if (res.statusCode == 200) {
         final d = _json(res);
-        await _repo.setSetting('trakt_access_token', d['access_token']);
-        await _repo.setSetting('trakt_refresh_token', d['refresh_token']);
+        final access = d is Map ? d['access_token'] : null;
+        final rotated = d is Map ? d['refresh_token'] : null;
+        // A 200 whose body isn't the token pair (a proxy hiccup, an HTML
+        // interstitial) must not overwrite good credentials with null.
+        if (access is! String || access.isEmpty) return false;
+        await _repo.setSetting('trakt_access_token', access);
+        if (rotated is String && rotated.isNotEmpty) {
+          await _repo.setSetting('trakt_refresh_token', rotated);
+        }
+        await _setNeedsReconnect(false);
         return true;
       }
-      // Refresh token itself is dead — clear so the UI stops claiming
-      // "Connected" and the user can re-auth.
-      if (res.statusCode == 401) await disconnect();
+      // A 401 here has two very different authors, and they were being
+      // conflated. The Worker gates /v1/trakt/oauth/* behind the LUMEN
+      // session and answers {"error":"unauthorized"} when that bearer is the
+      // stale one — nothing to do with Trakt, and no reason to touch the
+      // Trakt account at all.
+      if (res.statusCode == 401 && !_isLumenAuthFailure(res)) {
+        // Trakt said no. It may genuinely be revoked, or this may just be a
+        // refresh token another device rotated away from us. Flag it; the
+        // next sync pull can still repair it, and nothing is deleted.
+        await _setNeedsReconnect(true);
+      }
     } catch (_) {/* network hiccup — keep the token, try again later */}
     return false;
   }
+
+  /// A 401 authored by the Worker's own auth gate (`{"error":"unauthorized"}`)
+  /// rather than forwarded from Trakt. See [_exchangeRefreshToken].
+  static bool _isLumenAuthFailure(Response res) =>
+      res.statusCode == 401 && _proxyError(res) == 'unauthorized';
 
   /// Authenticated GET that transparently refreshes an expired access token
   /// once and retries. All read endpoints go through here so a stale token
   /// self-heals instead of blanking the user's Trakt rows.
   Future<Response<dynamic>> _authGet(String url,
       {Map<String, dynamic>? queryParameters}) async {
-    Future<Response<dynamic>> go() async => _dio.get(url,
-        queryParameters: queryParameters,
-        options: Options(headers: await _authHeaders()));
+    // Remember which access token this attempt actually carried: a 401 that
+    // raced a sibling's refresh needs a retry, not a second exchange.
+    String? sent;
+    Future<Response<dynamic>> go() async {
+      final headers = await _authHeaders();
+      sent = headers['Authorization']?.replaceFirst('Bearer ', '');
+      return _dio.get(url,
+          queryParameters: queryParameters, options: Options(headers: headers));
+    }
+
     var res = await go();
-    if (res.statusCode == 401 && await _refreshToken()) {
+    if (res.statusCode == 401 && await _refreshToken(usedToken: sent)) {
       res = await go();
     } else if (res.statusCode == 403 && await _recoverKey()) {
       res = await go();
     }
+    // The token demonstrably works — retire any "reconnect" prompt raised by
+    // an earlier stale-copy refusal.
+    if (res.statusCode == 200) unawaited(_setNeedsReconnect(false));
     return res;
   }
 
@@ -392,11 +509,17 @@ class TraktService {
   /// timeout) — callers use that distinction to decide queue vs drop.
   Future<int?> _authPostStatus(String url, Object body) async {
     try {
-      Future<Response<dynamic>> go() async => _dio.post(url,
-          data: body is String ? body : jsonEncode(body),
-          options: Options(headers: await _authHeaders()));
+      String? sent;
+      Future<Response<dynamic>> go() async {
+        final headers = await _authHeaders();
+        sent = headers['Authorization']?.replaceFirst('Bearer ', '');
+        return _dio.post(url,
+            data: body is String ? body : jsonEncode(body),
+            options: Options(headers: headers));
+      }
+
       var res = await go();
-      if (res.statusCode == 401 && await _refreshToken()) {
+      if (res.statusCode == 401 && await _refreshToken(usedToken: sent)) {
         res = await go();
       } else if (res.statusCode == 403 && await _recoverKey()) {
         res = await go();
@@ -802,9 +925,14 @@ class TraktService {
       return (
         configured: true,
         ok: false,
-        detail: res.statusCode == 401
-            ? 'Token expired — reconnect'
-            : 'HTTP ${res.statusCode}'
+        detail: res.statusCode != 401
+            ? 'HTTP ${res.statusCode}'
+            // "Expired" was the wrong word for the common case: an expired
+            // token refreshes itself one line above this. Reaching here means
+            // the refresh was refused (say Trakt is), or could not run at all.
+            : await needsReconnect()
+                ? 'Trakt refused the saved sign-in — reconnect'
+                : 'Could not refresh the token — will retry'
       );
     } catch (_) {
       return (configured: true, ok: false, detail: 'Unreachable');
@@ -1090,11 +1218,14 @@ class TraktService {
     await refreshServerClientId(force: true);
 
     final tok = await token();
+    final stale = await needsReconnect();
     out.add(TraktCheck('Access token',
-        ok: tok != null && tok.isNotEmpty,
+        ok: tok != null && tok.isNotEmpty && !stale,
         detail: (tok == null || tok.isEmpty)
             ? 'none saved — not connected'
-            : 'present'));
+            : stale
+                ? 'saved, but Trakt refused to refresh it — reconnect'
+                : 'present'));
     final cid = await _clientId();
     final fromServer =
         (await _repo.getSetting(_serverClientIdKey))?.isNotEmpty ?? false;
@@ -1110,7 +1241,14 @@ class TraktService {
                     ? 'from your Lumen account (matches the token)'
                     : 'built-in'));
 
-    if (tok == null || tok.isEmpty) return out;
+    if (tok == null || tok.isEmpty) {
+      // The run stops here on purpose — every check below is authenticated.
+      // Saying so beats a panel that looks like it half-ran.
+      out.add(const TraktCheck('Endpoint checks',
+          ok: false,
+          detail: 'Skipped — connect a Trakt account and run this again.'));
+      return out;
+    }
 
     Future<void> probe(String label, String url,
         {bool countList = true}) async {
@@ -1747,6 +1885,13 @@ final traktConnectedProvider = FutureProvider<bool>((ref) async {
 final traktUsernameProvider = FutureProvider<String?>((ref) async {
   final svc = await ref.watch(traktServiceProvider.future);
   return svc.username();
+});
+
+/// "Trakt refused the saved sign-in" — tokens are still here, but a refresh
+/// came back no. Drives the reconnect prompt on the Trakt screen.
+final traktNeedsReconnectProvider = FutureProvider<bool>((ref) async {
+  final svc = await ref.watch(traktServiceProvider.future);
+  return svc.needsReconnect();
 });
 
 final traktWatchlistProvider = FutureProvider<List<TraktItem>>((ref) async {

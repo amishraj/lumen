@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
@@ -97,9 +99,82 @@ Future<void> precacheAuroraImage(
   required double width,
 }) {
   if (url == null || url.isEmpty) return Future<void>.value();
-  return precacheImage(
-      auroraImageProvider(context, url, width: width), context,
+  return precacheImage(auroraImageProvider(context, url, width: width), context,
       onError: (_, __) {/* a cold backdrop just loads late — never throw */});
+}
+
+/// Artwork for a downloaded title: the poster saved next to the video file,
+/// with the network copy only as a fallback.
+///
+/// The offline library must look like a library with the radio off, and the
+/// shared artwork cache cannot be relied on for that — iOS purges the Caches
+/// directory under storage pressure, exactly the pressure a few downloaded
+/// films create. So each download keeps its own poster, and this widget draws
+/// that file first.
+class AuroraOfflineImage extends StatelessWidget {
+  const AuroraOfflineImage({
+    super.key,
+    required this.filePath,
+    required this.fallbackUrl,
+    required this.width,
+    required this.height,
+    this.radius = 12,
+    this.fallbackText,
+  });
+
+  /// Absolute path of the locally-saved poster (may be null or missing).
+  final String? filePath;
+
+  /// Remote poster, drawn only when there is no local file.
+  final String? fallbackUrl;
+  final double width;
+  final double height;
+  final double radius;
+  final String? fallbackText;
+
+  /// `existsSync` per tile per frame would be a syscall inside the scroll
+  /// loop. The answer only changes when a download is added or deleted, and
+  /// both paths clear this.
+  static final Map<String, bool> _exists = {};
+
+  static void forgetCachedExistence() => _exists.clear();
+
+  static bool _has(String path) => _exists[path] ??= File(path).existsSync();
+
+  @override
+  Widget build(BuildContext context) {
+    final p = filePath;
+    if (p != null && p.isNotEmpty && _has(p)) {
+      final media = MediaQuery.of(context);
+      final decodeW = width.isFinite ? width : media.size.width;
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: Image.file(
+          File(p),
+          width: width,
+          height: height,
+          fit: BoxFit.cover,
+          cacheWidth: (decodeW * media.devicePixelRatio).round(),
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) {
+            _exists[p] = false;
+            return _Fallback(
+                width: width,
+                height: height,
+                radius: radius,
+                text: fallbackText);
+          },
+        ),
+      );
+    }
+    return AuroraImage(
+      url: fallbackUrl,
+      width: width,
+      height: height,
+      radius: radius,
+      fallbackText: fallbackText,
+    );
+  }
 }
 
 /// A dark tile that *contains* a channel logo (IPTV logos are transparent
@@ -171,7 +246,8 @@ class AuroraLogoTile extends StatelessWidget {
 }
 
 class _Loading extends StatelessWidget {
-  const _Loading({required this.width, required this.height, required this.radius});
+  const _Loading(
+      {required this.width, required this.height, required this.radius});
   final double width;
   final double height;
   final double radius;

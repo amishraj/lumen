@@ -84,6 +84,27 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
 
   String get _showTitle => cleanTitle(widget.series.name).title;
 
+  /// Show-level artwork and year for anything downloaded from this page.
+  ///
+  /// Read from the detail bundle the header already opened — never a fetch of
+  /// its own — and falling back to the library's own logo so a download
+  /// started before TMDB answers still gets a poster saved with it.
+  String? get showPoster {
+    final b = ref
+        .read(detailBundleProvider((title: widget.series.name, isShow: true)))
+        .valueOrNull;
+    return b?.tmdb?.poster ?? b?.omdb?.poster ?? widget.series.logo;
+  }
+
+  String? get showYear {
+    final b = ref
+        .read(detailBundleProvider((title: widget.series.name, isShow: true)))
+        .valueOrNull;
+    final release = b?.tmdb?.releaseDate;
+    return b?.omdb?.year ??
+        (release != null && release.length >= 4 ? release.substring(0, 4) : null);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -651,6 +672,14 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
           ),
         );
 
+    final compact = Aurora.isCompact(context);
+    // A compact row draws its own 6px touch inset (so the focus/press wash
+    // isn't flush against the text), so the sliver gives back the same 6 —
+    // which lands episode text on exactly the page gutter the season rail and
+    // the hero copy use. Without this the list sat one card-padding further
+    // in than everything above it, which is the "too much margin" look.
+    final listMargin = compact ? margin - 6 : margin;
+
     return [
       SliverToBoxAdapter(
         child: Padding(
@@ -693,7 +722,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
         ),
       ),
       SliverPadding(
-        padding: EdgeInsets.symmetric(horizontal: margin),
+        padding: EdgeInsets.symmetric(horizontal: listMargin),
         sliver: SliverList(
           delegate: SliverChildBuilderDelegate(
             (context, i) {
@@ -712,11 +741,24 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
                 progress: _progFor(ep),
                 watched: _isWatched(ep),
                 isResume: isResume,
+                compact: compact,
+                isLast: i == inSeason.length - 1,
                 downloadAction: (downloadsSupported && !_editingWatched)
                     ? _EpisodeDownloadButton(
                         showName: widget.series.name,
                         episode: ep,
                         episodeTitle: _titleFor(ep),
+                        // Saved alongside the file so the offline library can
+                        // group this under its show, with a poster, without a
+                        // network. The SHOW poster deliberately, not the
+                        // episode still: the offline screen browses by show.
+                        meta: DownloadMeta(
+                          posterUrl: showPoster,
+                          year: showYear,
+                          overview: _tmdb[(ep.season, ep.episode)]?.overview ??
+                              ep.plot,
+                          runtimeSecs: ep.durationSecs,
+                        ),
                       )
                     : null,
                 editing: _editingWatched,
@@ -935,9 +977,23 @@ class _EpisodeCard extends StatelessWidget {
     required this.watched,
     required this.isResume,
     required this.onPlay,
+    this.compact = false,
+    this.isLast = false,
     this.editing = false,
     this.downloadAction,
   });
+
+  /// Phone-class layout: no card. A card needs its own padding, its own
+  /// border and a gutter between it and the page — roughly 60px of a ~320px
+  /// line spent on chrome, which is why the title row had nothing left and
+  /// the WATCHED pill pushed it into a RenderFlex overflow. Compact drops the
+  /// surface entirely and lets the rows sit on the page, separated by a
+  /// hairline, the way a phone list should read.
+  final bool compact;
+
+  /// Suppresses the trailing hairline on the final compact row, so the list
+  /// ends rather than trailing off.
+  final bool isLast;
 
   /// Edit mode: the card shows a checkbox and [onPlay] toggles watched instead
   /// of starting playback. The visual change is the point — a control whose
@@ -960,205 +1016,369 @@ class _EpisodeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final art = meta?.still ?? episode.still ?? fallbackArt;
-    final overview = meta?.overview ?? episode.plot;
-    final rating = meta?.rating;
     final frac = progress?.fraction ?? 0;
     final inProgress = !watched && frac > 0.02 && frac < 0.97;
 
     return AuroraFocusable(
-      radius: 16,
-      scale: 1.015,
+      radius: compact ? 12 : 16,
+      // A borderless full-width row has nothing to scale against — growing it
+      // just nudges the text off the gutter it shares with the rest of the
+      // page. Only the card gets the lift.
+      scale: compact ? 1.0 : 1.015,
       // Don't yank focus to the resume episode while editing — the user is
       // working through the list, not resuming.
       autofocus: isResume && !editing,
       onActivate: onPlay,
-      builder: (context, focused) => AnimatedContainer(
-        duration: Aurora.fast,
-        margin: const EdgeInsets.symmetric(vertical: 5),
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: focused ? Aurora.glassHi : Aurora.glass,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-              color: isResume && !focused
-                  ? const Color(0x554CC2FF)
-                  : Aurora.hairline),
+      builder: (context, focused) => compact
+          ? _compactRow(context, focused, frac, inProgress)
+          : _card(context, focused, frac, inProgress),
+    );
+  }
+
+  /// The still, with every overlay it can carry: the watched dim + check, the
+  /// focus play affordance, and the resume progress bar. Shared by both
+  /// layouts so a phone and a TV never disagree about what an episode looks
+  /// like — only about how much room it gets.
+  Widget _still(
+    BuildContext context, {
+    required bool focused,
+    required double width,
+    required double height,
+    required double radius,
+    required double frac,
+    required bool inProgress,
+  }) {
+    final art = meta?.still ?? episode.still ?? fallbackArt;
+    return Stack(children: [
+      Opacity(
+        opacity: watched ? 0.55 : 1,
+        child: AuroraImage(
+          url: art,
+          width: width,
+          height: height,
+          radius: radius,
+          fallbackText: title,
         ),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          if (editing) ...[
-            Icon(
-              watched
-                  ? Icons.check_box_rounded
-                  : Icons.check_box_outline_blank_rounded,
-              size: 24,
-              color: watched ? Aurora.accent : Aurora.textDim,
+      ),
+      // Watched check, centred on the still (local progress OR Trakt).
+      // Fades out while focused so the play affordance below reads.
+      if (watched)
+        Positioned.fill(
+          child: AnimatedOpacity(
+            opacity: focused ? 0 : 1,
+            duration: Aurora.fast,
+            child: CenterSeenBadge(size: compact ? 26 : 38),
+          ),
+        ),
+      // Play affordance on focus.
+      Positioned.fill(
+        child: AnimatedOpacity(
+          opacity: focused ? 1 : 0,
+          duration: Aurora.fast,
+          child: Container(
+            decoration: BoxDecoration(
+              color: const Color(0x59000000),
+              borderRadius: BorderRadius.circular(radius),
             ),
-            const SizedBox(width: 12),
-          ],
-          Stack(children: [
-            Opacity(
-              opacity: watched ? 0.55 : 1,
-              child: AuroraImage(
-                url: art,
-                width: 196,
-                height: 110,
-                radius: 10,
-                fallbackText: title,
-              ),
-            ),
-            // Watched check, centred on the still (local progress OR Trakt).
-            // Fades out while focused so the play affordance below reads.
-            if (watched)
-              Positioned.fill(
-                child: AnimatedOpacity(
-                  opacity: focused ? 0 : 1,
-                  duration: Aurora.fast,
-                  child: const CenterSeenBadge(),
-                ),
-              ),
-            // Play affordance on focus.
-            Positioned.fill(
-              child: AnimatedOpacity(
-                opacity: focused ? 1 : 0,
-                duration: Aurora.fast,
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: const Color(0x59000000),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: const Icon(Icons.play_circle_fill_rounded,
-                      color: Colors.white, size: 42),
-                ),
+            child: Icon(Icons.play_circle_fill_rounded,
+                color: Colors.white, size: compact ? 30 : 42),
+          ),
+        ),
+      ),
+      // Resume progress overlay along the bottom of the still. Compact has no
+      // room for the "42% watched" caption inside a ~78px-tall thumbnail, so
+      // it keeps the bar and moves the number to the meta line.
+      if (inProgress)
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius:
+                  BorderRadius.vertical(bottom: Radius.circular(radius)),
+              gradient: const LinearGradient(
+                begin: Alignment.bottomCenter,
+                end: Alignment.topCenter,
+                colors: [Color(0xCC000000), Color(0x00000000)],
               ),
             ),
-            // Resume progress overlay along the bottom of the still.
-            if (inProgress)
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: Container(
-                  decoration: const BoxDecoration(
-                    borderRadius:
-                        BorderRadius.vertical(bottom: Radius.circular(10)),
-                    gradient: LinearGradient(
-                      begin: Alignment.bottomCenter,
-                      end: Alignment.topCenter,
-                      colors: [Color(0xCC000000), Color(0x00000000)],
-                    ),
-                  ),
-                  padding: const EdgeInsets.fromLTRB(8, 10, 8, 6),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text('${(frac * 100).round()}% watched',
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700)),
-                      const SizedBox(height: 4),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
-                        child: SizedBox(
-                          height: 3,
-                          child: Stack(children: [
-                            Container(color: const Color(0x40FFFFFF)),
-                            FractionallySizedBox(
-                              widthFactor: frac,
-                              child: const DecoratedBox(
-                                  decoration:
-                                      BoxDecoration(gradient: Aurora.gradient)),
-                            ),
-                          ]),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ]),
-          const SizedBox(width: 16),
-          Expanded(
+            padding: compact
+                ? const EdgeInsets.fromLTRB(6, 12, 6, 5)
+                : const EdgeInsets.fromLTRB(8, 10, 8, 6),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                const SizedBox(height: 2),
-                Row(children: [
-                  if (isResume) ...[
-                    const Icon(Icons.play_arrow_rounded,
-                        size: 16, color: Aurora.accent),
-                    const SizedBox(width: 3),
-                  ],
-                  Expanded(
-                    child: Text(
-                      'E${episode.episode} · $title',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 14.5,
-                          color: watched ? Aurora.textDim : Aurora.text),
-                    ),
-                  ),
-                  if (rating != null && rating > 0) ...[
-                    const SizedBox(width: 8),
-                    ImdbChip(rating),
-                  ],
-                  // Explicit "WATCHED" pill right in the title row — the
-                  // thumbnail's dim+check treatment is easy to miss while
-                  // scanning a season, this reads unmistakably at a glance.
-                  if (watched && !isResume) ...[
-                    const SizedBox(width: 8),
-                    const _WatchedPill(),
-                  ],
-                  if (downloadAction != null) ...[
-                    const SizedBox(width: 6),
-                    downloadAction!,
-                  ],
-                ]),
-                const SizedBox(height: 4),
-                // Status line.
-                if (isResume)
-                  Text(
-                    inProgress
-                        ? 'Continue · ${(frac * 100).round()}% watched'
-                        : 'Up next',
-                    style: const TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                        color: Aurora.accent),
-                  )
-                else if (watched)
-                  const Row(children: [
-                    Icon(Icons.check_rounded, size: 13, color: Aurora.good),
-                    SizedBox(width: 4),
-                    Text('Watched',
-                        style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: Aurora.good)),
-                  ]),
-                const SizedBox(height: 4),
-                if (overview != null)
-                  Text(
-                    overview,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 12.5, height: 1.45, color: Aurora.textDim),
-                  ),
-                if (episode.durationSecs != null) ...[
-                  const SizedBox(height: 6),
-                  Text('${(episode.durationSecs! / 60).round()} min',
-                      style: Aurora.caption),
+                if (!compact) ...[
+                  Text('${(frac * 100).round()}% watched',
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
                 ],
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: SizedBox(
+                    height: 3,
+                    child: Stack(children: [
+                      Container(color: const Color(0x40FFFFFF)),
+                      FractionallySizedBox(
+                        widthFactor: frac,
+                        child: const DecoratedBox(
+                            decoration:
+                                BoxDecoration(gradient: Aurora.gradient)),
+                      ),
+                    ]),
+                  ),
+                ),
               ],
             ),
           ),
-        ]),
+        ),
+    ]);
+  }
+
+  /// Status / rating / runtime, as a [Wrap]. A Row here is what overflowed:
+  /// its children are intrinsically sized, so on a narrow line they simply
+  /// run off the end. A Wrap cannot — worst case it takes a second line.
+  Widget _metaLine(double frac, bool inProgress, {required bool compact}) {
+    final rating = meta?.rating;
+    final mins = episode.durationSecs == null
+        ? null
+        : '${(episode.durationSecs! / 60).round()} min';
+    final bits = <Widget>[
+      if (isResume)
+        Text(
+          inProgress ? 'Continue · ${(frac * 100).round()}%' : 'Up next',
+          style: const TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: Aurora.accent),
+        )
+      else if (watched)
+        const Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.check_rounded, size: 13, color: Aurora.good),
+          SizedBox(width: 4),
+          Text('Watched',
+              style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: Aurora.good)),
+        ])
+      else if (inProgress)
+        Text('${(frac * 100).round()}% watched',
+            style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: Aurora.textDim)),
+      if (compact && rating != null && rating > 0) ImdbChip(rating),
+      if (mins != null) Text(mins, style: Aurora.caption),
+    ];
+    if (bits.isEmpty) return const SizedBox.shrink();
+    return Wrap(
+      spacing: 10,
+      runSpacing: 4,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: bits,
+    );
+  }
+
+  /// Phone layout: still + title on one line, description full-width beneath
+  /// it. Giving the description the whole row instead of the ~130px left over
+  /// beside the thumbnail is the difference between two readable lines and
+  /// two words and an ellipsis.
+  Widget _compactRow(
+      BuildContext context, bool focused, double frac, bool inProgress) {
+    final overview = meta?.overview ?? episode.plot;
+    final w = MediaQuery.sizeOf(context).width;
+    final thumbW = (w * 0.30).clamp(104.0, 148.0);
+    final thumbH = thumbW * 9 / 16;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        AnimatedContainer(
+          duration: Aurora.fast,
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+          decoration: BoxDecoration(
+            color: focused ? Aurora.glassHi : Colors.transparent,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                if (editing) ...[
+                  Icon(
+                    watched
+                        ? Icons.check_box_rounded
+                        : Icons.check_box_outline_blank_rounded,
+                    size: 22,
+                    color: watched ? Aurora.accent : Aurora.textDim,
+                  ),
+                  const SizedBox(width: 10),
+                ],
+                _still(context,
+                    focused: focused,
+                    width: thumbW,
+                    height: thumbH,
+                    radius: 8,
+                    frac: frac,
+                    inProgress: inProgress),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(children: [
+                        if (isResume) ...[
+                          const Icon(Icons.play_arrow_rounded,
+                              size: 15, color: Aurora.accent),
+                          const SizedBox(width: 3),
+                        ],
+                        // The ONLY thing on this line besides the resume
+                        // caret. Everything that used to crowd it — the IMDb
+                        // chip, the WATCHED pill, the download button — has
+                        // moved somewhere that cannot squeeze the title.
+                        Expanded(
+                          child: Text(
+                            'E${episode.episode} · $title',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 14,
+                                height: 1.25,
+                                color: watched ? Aurora.textDim : Aurora.text),
+                          ),
+                        ),
+                      ]),
+                      const SizedBox(height: 5),
+                      _metaLine(frac, inProgress, compact: true),
+                    ],
+                  ),
+                ),
+                if (downloadAction != null) ...[
+                  const SizedBox(width: 6),
+                  downloadAction!,
+                ],
+              ]),
+              if (overview != null && overview.trim().isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  overview,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 12.5, height: 1.4, color: Aurora.textDim),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (!isLast)
+          Container(
+            height: 1,
+            margin: const EdgeInsets.symmetric(horizontal: 6),
+            color: Aurora.hairline,
+          ),
+      ],
+    );
+  }
+
+  /// The 10-foot / tablet layout, unchanged: a glass card with the copy beside
+  /// the still. There is room for it there.
+  Widget _card(
+      BuildContext context, bool focused, double frac, bool inProgress) {
+    final overview = meta?.overview ?? episode.plot;
+    final rating = meta?.rating;
+
+    return AnimatedContainer(
+      duration: Aurora.fast,
+      margin: const EdgeInsets.symmetric(vertical: 5),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: focused ? Aurora.glassHi : Aurora.glass,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+            color: isResume && !focused
+                ? const Color(0x554CC2FF)
+                : Aurora.hairline),
       ),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        if (editing) ...[
+          Icon(
+            watched
+                ? Icons.check_box_rounded
+                : Icons.check_box_outline_blank_rounded,
+            size: 24,
+            color: watched ? Aurora.accent : Aurora.textDim,
+          ),
+          const SizedBox(width: 12),
+        ],
+        _still(context,
+            focused: focused,
+            width: 196,
+            height: 110,
+            radius: 10,
+            frac: frac,
+            inProgress: inProgress),
+        const SizedBox(width: 16),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SizedBox(height: 2),
+              Row(children: [
+                if (isResume) ...[
+                  const Icon(Icons.play_arrow_rounded,
+                      size: 16, color: Aurora.accent),
+                  const SizedBox(width: 3),
+                ],
+                Expanded(
+                  child: Text(
+                    'E${episode.episode} · $title',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14.5,
+                        color: watched ? Aurora.textDim : Aurora.text),
+                  ),
+                ),
+                if (rating != null && rating > 0) ...[
+                  const SizedBox(width: 8),
+                  ImdbChip(rating),
+                ],
+                // Explicit "WATCHED" pill right in the title row — the
+                // thumbnail's dim+check treatment is easy to miss while
+                // scanning a season, this reads unmistakably at a glance.
+                if (watched && !isResume) ...[
+                  const SizedBox(width: 8),
+                  const _WatchedPill(),
+                ],
+                if (downloadAction != null) ...[
+                  const SizedBox(width: 6),
+                  downloadAction!,
+                ],
+              ]),
+              const SizedBox(height: 4),
+              _metaLine(frac, inProgress, compact: false),
+              const SizedBox(height: 6),
+              if (overview != null)
+                Text(
+                  overview,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 12.5, height: 1.45, color: Aurora.textDim),
+                ),
+            ],
+          ),
+        ),
+      ]),
     );
   }
 }
@@ -1171,11 +1391,13 @@ class _EpisodeDownloadButton extends ConsumerWidget {
     required this.showName,
     required this.episode,
     required this.episodeTitle,
+    this.meta = const DownloadMeta(),
   });
 
   final String showName;
   final Episode episode;
   final String episodeTitle;
+  final DownloadMeta meta;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1224,6 +1446,7 @@ class _EpisodeDownloadButton extends ConsumerWidget {
                       episode: episode.episode,
                       iptvUrl:
                           episode.url.isNotEmpty ? episode.url : null,
+                      meta: meta,
                     );
                     messenger.showSnackBar(SnackBar(
                         backgroundColor: Aurora.bgRaised,
@@ -1273,3 +1496,41 @@ class _WatchedPill extends StatelessWidget {
     );
   }
 }
+
+/// Test-only handle on one episode row.
+///
+/// The phone layout overflowed for months — a Row of intrinsically-sized
+/// chips (IMDb, WATCHED, download) on a ~320px line has no give, and it fails
+/// at layout time, which no analyzer run catches. This seam lets
+/// `test/episode_row_layout_test.dart` put the real widget under real phone
+/// constraints instead of a hand-copied approximation of it.
+@visibleForTesting
+Widget debugEpisodeRow({
+  required Episode episode,
+  TmdbEpisode? meta,
+  required String title,
+  String? fallbackArt,
+  ({double fraction, bool watched, int updatedAt})? progress,
+  bool watched = false,
+  bool isResume = false,
+  bool compact = false,
+  bool isLast = false,
+  bool editing = false,
+  Widget? downloadAction,
+}) =>
+    _EpisodeCard(
+      episode: episode,
+      meta: meta,
+      title: title,
+      fallbackArt: fallbackArt,
+      progress: progress,
+      watched: watched,
+      isResume: isResume,
+      compact: compact,
+      isLast: isLast,
+      editing: editing,
+      downloadAction: downloadAction,
+      onPlay: _noop,
+    );
+
+void _noop() {}

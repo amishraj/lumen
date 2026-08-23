@@ -107,6 +107,8 @@ class _TraktScreenState extends ConsumerState<TraktScreen> {
   Widget build(BuildContext context) {
     final connected = ref.watch(traktConnectedProvider);
     final username = ref.watch(traktUsernameProvider);
+    final needsReconnect =
+        ref.watch(traktNeedsReconnectProvider).valueOrNull ?? false;
 
     return Scaffold(
       appBar: AppBar(title: const Text('Trakt')),
@@ -118,6 +120,17 @@ class _TraktScreenState extends ConsumerState<TraktScreen> {
                 ? Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
+                      if (needsReconnect) ...[
+                        _ReconnectCard(
+                            busy: _polling,
+                            status: _status,
+                            onReconnect: _connect),
+                        const SizedBox(height: 16),
+                      ],
+                      if (_code != null) ...[
+                        _DeviceCodeCard(code: _code!),
+                        const SizedBox(height: 16),
+                      ],
                       _ConnectedCard(
                         username: username.valueOrNull,
                         onDisconnect: () async {
@@ -202,6 +215,71 @@ class _TraktScreenState extends ConsumerState<TraktScreen> {
   }
 }
 
+
+/// Shown when the saved sign-in still exists but Trakt refused to refresh it.
+///
+/// Deliberately not a disconnect: the tokens are kept (they may simply be a
+/// copy another device has since rotated, and the next sync pull repairs
+/// that), and re-running the device flow overwrites them in place. Nothing
+/// queued locally is lost either way.
+class _ReconnectCard extends StatelessWidget {
+  const _ReconnectCard(
+      {required this.busy, required this.status, required this.onReconnect});
+  final bool busy;
+
+  /// Whatever the device flow last said — including the reason it could not
+  /// start. Without it a failed Reconnect looks like a dead button.
+  final String? status;
+  final VoidCallback onReconnect;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: LumenTheme.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0x66F5A524)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Row(children: [
+            Icon(Icons.warning_amber_rounded,
+                size: 20, color: Color(0xFFF5A524)),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text('Trakt needs signing in again',
+                  style:
+                      TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+            ),
+          ]),
+          const SizedBox(height: 10),
+          const Text(
+            'Trakt turned down the saved sign-in, so lists and history are '
+            'not updating on this device. Nothing has been deleted — anything '
+            'you watch is still recorded locally and queued, and it goes up '
+            'the moment this is reconnected.',
+            style: TextStyle(
+                color: Color(0xFF9AA0B0), fontSize: 13, height: 1.5),
+          ),
+          const SizedBox(height: 14),
+          FilledButton.icon(
+            onPressed: busy ? null : onReconnect,
+            icon: Icon(busy ? Icons.hourglass_top : Icons.link),
+            label: Text(busy ? 'Waiting for authorization…' : 'Reconnect Trakt'),
+          ),
+          if (status != null) ...[
+            const SizedBox(height: 8),
+            Text(status!,
+                style:
+                    const TextStyle(color: Color(0xFF9AA0B0), fontSize: 12.5)),
+          ],
+        ],
+      ),
+    );
+  }
+}
 
 /// Shown when Trakt is NOT connected: what is and is not happening.
 ///

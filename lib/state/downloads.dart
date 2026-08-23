@@ -36,6 +36,71 @@ bool get downloadsSupported => Platform.isMacOS || Platform.isIOS;
 /// Where a task is in its life. Stored as the string name in the DB.
 enum DownloadStatus { queued, active, paused, done, error }
 
+/// Resolves the on-disk home of downloads, and — the point of the class —
+/// resolves it *freshly every launch*.
+///
+/// iOS hands an app a data container named by a UUID that the OS reassigns on
+/// every update and reinstall. An absolute path captured at download time
+/// (which is what v2.1 stored) is therefore dead the next time the user
+/// updates the app: the file is still there, under a different container, but
+/// nothing can find it. Downloads store a bare **file name**; the directory is
+/// asked for at runtime and joined on.
+class DownloadPaths {
+  DownloadPaths._();
+
+  static Directory? _dir;
+  static Directory? _art;
+
+  /// Set once at manager start-up, so the sync [absolute] below can work from
+  /// widget code without an await on every row.
+  static Future<void> prime() async {
+    final base = await getApplicationSupportDirectory();
+    final dir = Directory('${base.path}/downloads');
+    if (!await dir.exists()) await dir.create(recursive: true);
+    final art = Directory('${dir.path}/art');
+    if (!await art.exists()) await art.create(recursive: true);
+    _dir = dir;
+    _art = art;
+  }
+
+  static Future<Directory> dir() async {
+    if (_dir == null) await prime();
+    return _dir!;
+  }
+
+  static Future<Directory> artDir() async {
+    if (_art == null) await prime();
+    return _art!;
+  }
+
+  /// Absolute path for a stored media file name — null until [prime] has run.
+  static String? absolute(String? file) =>
+      (_dir == null || file == null || file.isEmpty)
+          ? null
+          : '${_dir!.path}/$file';
+
+  /// Absolute path for a stored poster file name.
+  static String? art(String? file) =>
+      (_art == null || file == null || file.isEmpty)
+          ? null
+          : '${_art!.path}/$file';
+
+  /// A filesystem-safe name that stays stable per key (so resume finds its
+  /// half-file) and keeps the source extension (so the player's demuxer gets
+  /// its usual hint).
+  static String fileNameFor(String key, String url) {
+    final safe = key.replaceAll(RegExp(r'[^a-z0-9]+'), '_');
+    var ext = '.mp4';
+    final path = Uri.tryParse(url)?.path ?? '';
+    final dot = path.lastIndexOf('.');
+    if (dot > 0 && path.length - dot <= 5) ext = path.substring(dot);
+    return '$safe$ext';
+  }
+
+  static String posterNameFor(String key) =>
+      '${key.replaceAll(RegExp(r'[^a-z0-9]+'), '_')}.jpg';
+}
+
 class DownloadTask {
   const DownloadTask({
     required this.key,
@@ -45,13 +110,20 @@ class DownloadTask {
     this.season,
     this.episode,
     required this.url,
-    required this.path,
+    required this.file,
     required this.status,
     this.error,
     this.quality,
     this.receivedBytes = 0,
     this.totalBytes,
     this.createdAt = 0,
+    this.showKey,
+    this.episodeTitle,
+    this.year,
+    this.poster,
+    this.posterUrl,
+    this.overview,
+    this.runtimeSecs,
   });
 
   final String key; // movie:<tk> or <tk>|s{n}e{n} — the progress key space
@@ -61,7 +133,10 @@ class DownloadTask {
   final int? season;
   final int? episode;
   final String url;
-  final String path;
+
+  /// Name relative to the downloads directory — never an absolute path.
+  /// See [DownloadPaths].
+  final String file;
   final DownloadStatus status;
   final String? error;
   final String? quality;
@@ -69,9 +144,43 @@ class DownloadTask {
   final int? totalBytes;
   final int createdAt;
 
+  // ---- Offline metadata (v7) ----------------------------------------------
+  /// titleKey of the parent show — the grouping key for the offline library.
+  final String? showKey;
+  final String? episodeTitle;
+  final String? year;
+
+  /// Locally-saved poster file name (under `<downloads>/art`). This is what
+  /// the offline screen renders; [posterUrl] is only a re-fetch hint.
+  final String? poster;
+  final String? posterUrl;
+  final String? overview;
+  final int? runtimeSecs;
+
+  /// Absolute media path, resolved against the *current* container.
+  String? get path => DownloadPaths.absolute(file);
+
+  /// Absolute poster path, resolved against the current container.
+  String? get posterPath => DownloadPaths.art(poster);
+
   double? get fraction => (totalBytes == null || totalBytes! <= 0)
       ? null
       : (receivedBytes / totalBytes!).clamp(0.0, 1.0);
+
+  bool get isReady => status == DownloadStatus.done;
+
+  /// True while bytes are moving or waiting to move — the "in progress"
+  /// section of the offline library.
+  bool get isPending =>
+      status == DownloadStatus.active ||
+      status == DownloadStatus.queued ||
+      status == DownloadStatus.paused ||
+      status == DownloadStatus.error;
+
+  /// The show an episode belongs to, keyed for grouping. Falls back to the
+  /// display title for rows written before v7 stored a show key.
+  String get groupKey =>
+      isEpisode ? (showKey ?? titleKey(showTitle ?? title)) : key;
 
   DownloadTask copyWith({
     DownloadStatus? status,
@@ -79,6 +188,7 @@ class DownloadTask {
     String? url,
     int? receivedBytes,
     int? totalBytes,
+    String? poster,
   }) =>
       DownloadTask(
         key: key,
@@ -88,33 +198,170 @@ class DownloadTask {
         season: season,
         episode: episode,
         url: url ?? this.url,
-        path: path,
+        file: file,
         status: status ?? this.status,
         error: error,
         quality: quality,
         receivedBytes: receivedBytes ?? this.receivedBytes,
         totalBytes: totalBytes ?? this.totalBytes,
         createdAt: createdAt,
+        showKey: showKey,
+        episodeTitle: episodeTitle,
+        year: year,
+        poster: poster ?? this.poster,
+        posterUrl: posterUrl,
+        overview: overview,
+        runtimeSecs: runtimeSecs,
       );
 
-  static DownloadTask fromRow(Map<String, Object?> r) => DownloadTask(
-        key: r['key'] as String,
-        title: r['title'] as String,
-        showTitle: r['show_title'] as String?,
-        isEpisode: '${r['kind']}' == 'episode',
-        season: r['season'] as int?,
-        episode: r['episode'] as int?,
-        url: r['url'] as String,
-        path: r['path'] as String,
-        status: DownloadStatus.values.firstWhere(
-            (s) => s.name == '${r['status']}',
-            orElse: () => DownloadStatus.error),
-        error: r['error'] as String?,
-        quality: r['quality'] as String?,
-        receivedBytes: (r['received_bytes'] as int?) ?? 0,
-        totalBytes: r['total_bytes'] as int?,
-        createdAt: (r['created_at'] as int?) ?? 0,
-      );
+  static DownloadTask fromRow(Map<String, Object?> r) {
+    // v7 moved to a relative name; pre-v7 rows are backfilled by the
+    // migration, but a row written by an even older binary (schema
+    // downgrade is a supported no-op) can still hold an absolute path.
+    final rawFile = (r['file'] as String?) ?? '';
+    final legacy = '${r['path'] ?? ''}';
+    final file = rawFile.isNotEmpty
+        ? rawFile
+        : (legacy.isEmpty ? '' : legacy.split('/').last);
+    return DownloadTask(
+      key: r['key'] as String,
+      title: r['title'] as String,
+      showTitle: r['show_title'] as String?,
+      isEpisode: '${r['kind']}' == 'episode',
+      season: r['season'] as int?,
+      episode: r['episode'] as int?,
+      url: r['url'] as String,
+      file: file,
+      status: DownloadStatus.values.firstWhere(
+          (s) => s.name == '${r['status']}',
+          orElse: () => DownloadStatus.error),
+      error: r['error'] as String?,
+      quality: r['quality'] as String?,
+      receivedBytes: (r['received_bytes'] as int?) ?? 0,
+      totalBytes: r['total_bytes'] as int?,
+      createdAt: (r['created_at'] as int?) ?? 0,
+      showKey: r['show_key'] as String?,
+      episodeTitle: r['episode_title'] as String?,
+      year: r['year'] as String?,
+      poster: r['poster'] as String?,
+      posterUrl: r['poster_url'] as String?,
+      overview: r['overview'] as String?,
+      runtimeSecs: r['runtime_secs'] as int?,
+    );
+  }
+}
+
+/// One show's downloaded episodes, already sorted — the unit the offline
+/// library browses by.
+class DownloadedShow {
+  const DownloadedShow({
+    required this.key,
+    required this.title,
+    required this.episodes,
+  });
+
+  final String key;
+  final String title;
+
+  /// Season-then-episode order, so the list reads like the show does.
+  final List<DownloadTask> episodes;
+
+  int get bytes => episodes.fold(0, (s, t) => s + t.receivedBytes);
+  int get readyCount => episodes.where((e) => e.isReady).length;
+
+  /// The first poster any episode managed to save.
+  String? get poster {
+    for (final e in episodes) {
+      if (e.poster != null) return e.poster;
+    }
+    return null;
+  }
+
+  String? get posterUrl {
+    for (final e in episodes) {
+      if (e.posterUrl != null) return e.posterUrl;
+    }
+    return null;
+  }
+
+  /// "S1 E1–E8" style span, or the single episode when there is only one.
+  String get seasonSummary {
+    final seasons = <int>{for (final e in episodes) e.season ?? 0}.toList()
+      ..sort();
+    if (seasons.length == 1) {
+      return 'Season ${seasons.first} · ${episodes.length} '
+          '${episodes.length == 1 ? 'episode' : 'episodes'}';
+    }
+    return '${seasons.length} seasons · ${episodes.length} episodes';
+  }
+}
+
+/// The whole offline library, split the way it is browsed. Built purely from
+/// local rows, so it renders identically with the radio off.
+class DownloadLibrary {
+  const DownloadLibrary({
+    required this.movies,
+    required this.shows,
+    required this.pending,
+    required this.all,
+  });
+
+  /// Finished films, newest download first.
+  final List<DownloadTask> movies;
+
+  /// Shows with at least one finished episode, newest download first.
+  final List<DownloadedShow> shows;
+
+  /// Anything not finished — downloading, queued, paused or failed.
+  final List<DownloadTask> pending;
+
+  final List<DownloadTask> all;
+
+  bool get isEmpty => all.isEmpty;
+  bool get hasReady => movies.isNotEmpty || shows.isNotEmpty;
+  int get readyCount =>
+      movies.length + shows.fold<int>(0, (s, x) => s + x.readyCount);
+  int get usedBytes => all.fold(0, (s, t) => s + t.receivedBytes);
+
+  static DownloadLibrary from(List<DownloadTask> tasks) {
+    final movies = <DownloadTask>[];
+    final pending = <DownloadTask>[];
+    final byShow = <String, List<DownloadTask>>{};
+
+    for (final t in tasks) {
+      if (!t.isReady) {
+        pending.add(t);
+        continue;
+      }
+      if (t.isEpisode) {
+        byShow.putIfAbsent(t.groupKey, () => []).add(t);
+      } else {
+        movies.add(t);
+      }
+    }
+
+    final shows = <DownloadedShow>[];
+    byShow.forEach((k, eps) {
+      eps.sort((a, b) {
+        final s = (a.season ?? 0).compareTo(b.season ?? 0);
+        return s != 0 ? s : (a.episode ?? 0).compareTo(b.episode ?? 0);
+      });
+      shows.add(DownloadedShow(
+        key: k,
+        title: eps.first.showTitle ?? eps.first.title,
+        episodes: eps,
+      ));
+    });
+    // Newest download first, matching the flat list people are used to.
+    int newest(List<DownloadTask> l) =>
+        l.fold(0, (m, t) => t.createdAt > m ? t.createdAt : m);
+    shows.sort((a, b) => newest(b.episodes).compareTo(newest(a.episodes)));
+    movies.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    pending.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+    return DownloadLibrary(
+        movies: movies, shows: shows, pending: pending, all: tasks);
+  }
 }
 
 /// Human-readable byte count for storage feedback ("1.4 GB").
@@ -139,15 +386,29 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     connectTimeout: const Duration(seconds: 20),
     // No receive timeout: a multi-GB body legitimately takes as long as it
     // takes. Stall detection is the byte counter, not a wall clock.
-    headers: {'User-Agent': 'Lumen/2.1'},
+    headers: {'User-Agent': 'Lumen/2.2'},
+  ));
+
+  /// Artwork is a side errand — short timeouts, never blocks the video.
+  final _art = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 8),
+    receiveTimeout: const Duration(seconds: 12),
+    headers: {'User-Agent': 'Lumen/2.2'},
   ));
 
   CancelToken? _cancel;
   String? _activeKey;
   bool _pumping = false;
 
+  /// Keys deleted while their transfer was still open. The writer holds a
+  /// buffered [IOSink]: deleting the file from under it does nothing, because
+  /// closing the sink flushes and *re-creates* it. So the removal is deferred
+  /// to after the sink is closed — see [_run]'s finally.
+  final Set<String> _deletedWhileActive = {};
+
   Future<void> _load() async {
     _repo = await _repoFuture;
+    await DownloadPaths.prime();
     final rows = await _repo!.db.downloadsAll();
     var tasks = rows.map(DownloadTask.fromRow).toList();
     // The app died mid-transfer: those rows say 'active' but nothing is
@@ -160,8 +421,13 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     }
     tasks = (await _repo!.db.downloadsAll()).map(DownloadTask.fromRow).toList();
     if (mounted) state = tasks;
+    unawaited(sweepOrphans());
     _pump();
   }
+
+  /// Wait until the manager has read its rows — the offline screen shows a
+  /// real state rather than a flash of "nothing downloaded" on cold open.
+  Future<void> get ready => _ready;
 
   DownloadTask? taskFor(String key) {
     for (final t in state) {
@@ -171,8 +437,7 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
   }
 
   /// Total bytes sitting on disk across every download — the storage number.
-  int get usedBytes =>
-      state.fold(0, (sum, t) => sum + t.receivedBytes);
+  int get usedBytes => state.fold(0, (sum, t) => sum + t.receivedBytes);
 
   void _patch(String key, DownloadTask Function(DownloadTask) fn) {
     if (!mounted) return;
@@ -189,10 +454,15 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     int? episode,
     required String url,
     String? quality,
+    String? showKey,
+    String? episodeTitle,
+    String? year,
+    String? posterUrl,
+    String? overview,
+    int? runtimeSecs,
   }) async {
     await _ready;
-    final dir = await _downloadsDir();
-    final path = '${dir.path}/${_fileNameFor(key, url)}';
+    final file = DownloadPaths.fileNameFor(key, url);
     await _repo!.db.downloadUpsert(
       key: key,
       title: title,
@@ -201,18 +471,52 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
       season: season,
       episode: episode,
       url: url,
-      path: path,
+      file: file,
       status: DownloadStatus.queued.name,
       quality: quality,
+      showKey: showKey,
+      episodeTitle: episodeTitle,
+      year: year,
+      posterUrl: posterUrl,
+      overview: overview,
+      runtimeSecs: runtimeSecs,
     );
     // Restarting: any half-file from a previous attempt is stale.
-    try {
-      final f = File(path);
-      if (await f.exists()) await f.delete();
-    } catch (_) {}
+    final abs = DownloadPaths.absolute(file);
+    if (abs != null) {
+      try {
+        final f = File(abs);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
     final rows = await _repo!.db.downloadsAll();
     if (mounted) state = rows.map(DownloadTask.fromRow).toList();
+    // Artwork in parallel with the video — a poster that never arrives costs
+    // the offline screen a fallback tile, not a download.
+    if (posterUrl != null && posterUrl.isNotEmpty) {
+      unawaited(_savePoster(key, posterUrl));
+    }
     _pump();
+  }
+
+  /// Fetch one poster into `<downloads>/art` so the offline library has real
+  /// artwork with the network off. Small (a few tens of KB), best-effort, and
+  /// skipped entirely when the file is already there.
+  Future<void> _savePoster(String key, String url) async {
+    try {
+      final name = DownloadPaths.posterNameFor(key);
+      final dir = await DownloadPaths.artDir();
+      final f = File('${dir.path}/$name');
+      if (!await f.exists() || await f.length() < 512) {
+        final res = await _art.get<List<int>>(url,
+            options: Options(responseType: ResponseType.bytes));
+        final bytes = res.data;
+        if (bytes == null || bytes.length < 512) return;
+        await f.writeAsBytes(bytes, flush: true);
+      }
+      await _repo?.db.downloadPoster(key, name);
+      _patch(key, (t) => t.copyWith(poster: name));
+    } catch (_) {/* the offline screen falls back to a lettered tile */}
   }
 
   Future<void> pause(String key) async {
@@ -225,26 +529,116 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
   Future<void> resume(String key, {String? freshUrl}) async {
     await _ready;
     _patch(
-        key,
-        (t) =>
-            t.copyWith(status: DownloadStatus.queued, url: freshUrl));
+        key, (t) => t.copyWith(status: DownloadStatus.queued, url: freshUrl));
     await _repo!.db
         .downloadStatus(key, DownloadStatus.queued.name, url: freshUrl);
     _pump();
   }
 
-  Future<void> delete(String key) async {
-    await _ready;
-    if (_activeKey == key) _cancel?.cancel('deleted');
+  /// Remove a download. **Synchronous from the user's point of view**: the row
+  /// leaves [state] in this turn of the event loop, so the list animates out
+  /// on the very next frame, and the row/file cleanup runs behind it.
+  ///
+  /// Everything after the state edit is best-effort by design — a phone that
+  /// is killed mid-cleanup leaves a stray file, which [sweepOrphans] reclaims
+  /// on the next launch. What must never happen is the reverse: a row the user
+  /// deleted still sitting there because a multi-gigabyte unlink was slow.
+  void delete(String key) {
     final t = taskFor(key);
-    if (t != null) {
-      try {
-        final f = File(t.path);
-        if (await f.exists()) await f.delete();
-      } catch (_) {/* the row still goes — a stray file is re-usable space */}
+    if (mounted) {
+      state = [
+        for (final x in state)
+          if (x.key != key) x
+      ];
     }
-    await _repo!.db.downloadDelete(key);
-    if (mounted) state = [for (final x in state) if (x.key != key) x];
+    unawaited(_purge(key, t));
+  }
+
+  Future<void> _purge(String key, DownloadTask? t) async {
+    try {
+      await _ready;
+      if (_activeKey == key) {
+        // The writer still owns the file; let [_run] unlink it once its sink
+        // is closed, or the flush would immediately re-create it.
+        _deletedWhileActive.add(key);
+        _cancel?.cancel('deleted');
+      } else {
+        await _deleteFilesFor(t ?? taskFor(key), key);
+      }
+      await _repo!.db.downloadDelete(key);
+    } catch (_) {
+      /* the row is already gone from the UI; disk sweep catches up */
+    }
+  }
+
+  /// Unlink the video and its poster. Both are resolved against the *current*
+  /// container, which is the whole reason downloads stopped being deletable in
+  /// v2.1 — the stored absolute path pointed at a container iOS had already
+  /// retired, so the unlink silently succeeded against nothing.
+  Future<void> _deleteFilesFor(DownloadTask? t, String key) async {
+    Future<void> rm(String? abs) async {
+      if (abs == null) return;
+      try {
+        final f = File(abs);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+
+    if (t != null && t.file.isNotEmpty) await rm(DownloadPaths.absolute(t.file));
+    await rm(DownloadPaths.art(t?.poster));
+    // The poster may exist on disk even when the row never recorded it — the
+    // fetch can land after the row was read, or before the update committed.
+    await rm(DownloadPaths.art(DownloadPaths.posterNameFor(key)));
+  }
+
+  /// Delete every download at once — the "reclaim the whole thing" control.
+  void deleteAll() {
+    final snapshot = List<DownloadTask>.from(state);
+    if (mounted) state = const [];
+    unawaited(() async {
+      for (final t in snapshot) {
+        await _purge(t.key, t);
+      }
+      await sweepOrphans();
+    }());
+  }
+
+  /// Delete every file in the downloads directory that no row claims.
+  ///
+  /// This is not hygiene, it is repair: v2.1 stored absolute paths, so after
+  /// an iOS app update Delete unlinked a path in a container that no longer
+  /// existed and the real file stayed forever — invisible, unreachable, and
+  /// counted against the user's storage. One pass at launch gives those bytes
+  /// back.
+  Future<int> sweepOrphans() async {
+    var freed = 0;
+    try {
+      final dir = await DownloadPaths.dir();
+      final art = await DownloadPaths.artDir();
+      final keep = <String>{
+        for (final t in state) ...[
+          if (t.file.isNotEmpty) t.file,
+          if (t.poster != null) t.poster!,
+          DownloadPaths.posterNameFor(t.key),
+        ],
+      };
+      Future<void> sweep(Directory d) async {
+        if (!await d.exists()) return;
+        await for (final e in d.list(followLinks: false)) {
+          if (e is! File) continue;
+          final name = e.uri.pathSegments.last;
+          if (keep.contains(name)) continue;
+          try {
+            freed += await e.length();
+            await e.delete();
+          } catch (_) {}
+        }
+      }
+
+      await sweep(dir);
+      await sweep(art);
+    } catch (_) {}
+    return freed;
   }
 
   /// A finished download's playable local path, or null. Existence-checked so
@@ -256,13 +650,27 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     if (row == null || '${row['status']}' != DownloadStatus.done.name) {
       return null;
     }
-    final path = '${row['path']}';
-    if (await File(path).exists()) return path;
-    // The file is gone — reflect reality rather than a phantom "Downloaded".
+    final task = DownloadTask.fromRow(row);
+    final path = task.path;
+    if (path != null && await File(path).exists()) return path;
+    // The file is genuinely gone — reflect reality rather than a phantom
+    // "Downloaded". (Before v7 this fired after every app update, because the
+    // stored path pointed into the previous container; it now only fires when
+    // something outside the app really removed the file.)
     await _repo!.db.downloadDelete(key);
-    if (mounted) state = [for (final x in state) if (x.key != key) x];
+    if (mounted) {
+      state = [
+        for (final x in state)
+          if (x.key != key) x
+      ];
+    }
     return null;
   }
+
+  /// Sync answer to "is this key playable offline right now?" — cheap enough
+  /// for a card badge. The authoritative, disk-checked answer is
+  /// [playablePath]; this is the render-time hint.
+  bool isReady(String key) => taskFor(key)?.isReady ?? false;
 
   // ---- The pump: one transfer at a time -----------------------------------
 
@@ -287,12 +695,21 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
   }
 
   Future<void> _run(DownloadTask t) async {
+    final abs = DownloadPaths.absolute(t.file);
+    if (abs == null) {
+      const msg = 'Could not open storage for this download';
+      await _repo!.db
+          .downloadStatus(t.key, DownloadStatus.error.name, error: msg);
+      _patch(
+          t.key, (x) => x.copyWith(status: DownloadStatus.error, error: msg));
+      return;
+    }
     _activeKey = t.key;
     _cancel = CancelToken();
     _patch(t.key, (x) => x.copyWith(status: DownloadStatus.active));
     await _repo!.db.downloadStatus(t.key, DownloadStatus.active.name);
 
-    final file = File(t.path);
+    final file = File(abs);
     var start = 0;
     try {
       if (await file.exists()) start = await file.length();
@@ -318,8 +735,7 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
           lenHeader == null ? null : start + (int.tryParse(lenHeader) ?? 0);
 
       await file.parent.create(recursive: true);
-      sink = file.openWrite(
-          mode: start > 0 ? FileMode.append : FileMode.write);
+      sink = file.openWrite(mode: start > 0 ? FileMode.append : FileMode.write);
 
       var received = start;
       var lastPersist = DateTime.now();
@@ -332,10 +748,8 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
         // setState storm or a write-per-chunk on the single DB connection.
         if (now.difference(lastNotify).inMilliseconds >= 250) {
           lastNotify = now;
-          _patch(
-              t.key,
-              (x) => x.copyWith(
-                  receivedBytes: received, totalBytes: total));
+          _patch(t.key,
+              (x) => x.copyWith(receivedBytes: received, totalBytes: total));
         }
         if (now.difference(lastPersist).inSeconds >= 2) {
           lastPersist = now;
@@ -346,6 +760,10 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
       await sink.flush();
       await sink.close();
       sink = null;
+
+      // Deleted mid-transfer: the row is already gone from state and the DB —
+      // finishing the write would resurrect the bytes but nothing else.
+      if (_deletedWhileActive.contains(t.key)) return;
 
       await _repo!.db
           .downloadProgress(t.key, receivedBytes: received, totalBytes: total);
@@ -368,9 +786,9 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
             : 'Network error — retry when you\'re back online';
         await _repo!.db
             .downloadStatus(t.key, DownloadStatus.error.name, error: msg);
-        _patch(t.key,
-            (x) => x.copyWith(status: DownloadStatus.error, error: msg));
-      } else {
+        _patch(
+            t.key, (x) => x.copyWith(status: DownloadStatus.error, error: msg));
+      } else if (!_deletedWhileActive.contains(t.key)) {
         // Persist whatever arrived before the cancel, so resume is accurate.
         try {
           final len = await file.length();
@@ -390,26 +808,11 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
       } catch (_) {}
       _activeKey = null;
       _cancel = null;
+      // Now — and only now — is the file actually ours to unlink.
+      if (_deletedWhileActive.remove(t.key)) {
+        await _deleteFilesFor(t, t.key);
+      }
     }
-  }
-
-  static Future<Directory> _downloadsDir() async {
-    final base = await getApplicationSupportDirectory();
-    final dir = Directory('${base.path}/downloads');
-    if (!await dir.exists()) await dir.create(recursive: true);
-    return dir;
-  }
-
-  /// A filesystem-safe name that stays stable per key (so resume finds its
-  /// half-file) and keeps the source extension (so the player's demuxer gets
-  /// its usual hint).
-  static String _fileNameFor(String key, String url) {
-    final safe = key.replaceAll(RegExp(r'[^a-z0-9]+'), '_');
-    var ext = '.mp4';
-    final path = Uri.tryParse(url)?.path ?? '';
-    final dot = path.lastIndexOf('.');
-    if (dot > 0 && path.length - dot <= 5) ext = path.substring(dot);
-    return '$safe$ext';
   }
 }
 
@@ -417,14 +820,76 @@ final downloadManagerProvider =
     StateNotifierProvider<DownloadManager, List<DownloadTask>>(
         (ref) => DownloadManager(ref.watch(repositoryProvider.future)));
 
+/// The offline library, grouped for browsing. Recomputed only when the task
+/// list changes identity, which the manager does on real edits (and at ~4 Hz
+/// while a transfer runs — cheap for the tens of rows this ever holds).
+final downloadLibraryProvider = Provider<DownloadLibrary>(
+    (ref) => DownloadLibrary.from(ref.watch(downloadManagerProvider)));
+
+/// Completes once the manager has read its rows off disk.
+///
+/// The manager's state starts empty, which is indistinguishable from "nothing
+/// is downloaded" — so without this the offline screen opened on a flash of
+/// "Nothing downloaded yet" before the user's library appeared. On the one
+/// screen that has to be trustworthy when everything else is unavailable,
+/// that is the worst possible first frame.
+final downloadsReadyProvider = FutureProvider<bool>((ref) async {
+  await ref.watch(downloadManagerProvider.notifier).ready;
+  return true;
+});
+
 /// One title's download row (null = not downloaded), for buttons and badges.
-final downloadForKeyProvider = Provider.family<DownloadTask?, String>(
-    (ref, key) {
+final downloadForKeyProvider =
+    Provider.family<DownloadTask?, String>((ref, key) {
   for (final t in ref.watch(downloadManagerProvider)) {
     if (t.key == key) return t;
   }
   return null;
 });
+
+/// Every key that is ready to play offline. Cards watch this one set rather
+/// than a family-per-card, so a shelf of 30 posters costs one subscription.
+final downloadedKeysProvider = Provider<Set<String>>((ref) {
+  if (!downloadsSupported) return const <String>{};
+  return {
+    for (final t in ref.watch(downloadManagerProvider))
+      if (t.isReady) t.key,
+  };
+});
+
+/// Title-level "has an offline copy", for artwork badges.
+///
+/// Movies land here as `movie:<tk>`; a show lands as the bare `<tk>` as soon
+/// as ONE of its episodes is downloaded — a poster is the show, and the honest
+/// thing to tell someone scrolling a shelf is that part of it is on the
+/// device. The two namespaces cannot collide (movie keys carry the prefix).
+final downloadedTitleKeysProvider = Provider<Set<String>>((ref) {
+  // Cards watch this on EVERY platform, including the TV boxes where
+  // downloads don't exist. Returning early without touching the manager keeps
+  // a 2 GB Google TV from opening the downloads table and creating a storage
+  // directory at first paint, for a feature it can never use.
+  if (!downloadsSupported) return const <String>{};
+  final out = <String>{};
+  for (final t in ref.watch(downloadManagerProvider)) {
+    if (!t.isReady) continue;
+    if (t.isEpisode) {
+      final k = t.showKey ?? titleKey(t.showTitle ?? t.title);
+      if (k.isNotEmpty) out.add(k);
+    } else {
+      out.add(t.key);
+    }
+  }
+  return out;
+});
+
+/// Does [rawName] have something playable offline? Handles both shapes so
+/// callers don't have to know which key space a card belongs to.
+bool hasOfflineCopy(Set<String> titleKeys, String rawName,
+    {required bool isShow}) {
+  final k = titleKey(rawName);
+  if (k.isEmpty) return false;
+  return isShow ? titleKeys.contains(k) : titleKeys.contains('movie:$k');
+}
 
 /// The user's size preference. Read from settings; medium by default.
 final downloadQualityProvider = FutureProvider<DownloadQuality>((ref) async {
@@ -482,13 +947,41 @@ Future<({String url, String? quality})?> _resolveDownloadUrl(
   return null;
 }
 
+/// The handful of fields the offline library needs to render a title with the
+/// network off. Gathered at download time from whatever the calling screen
+/// already has — no extra lookups, and every field optional.
+class DownloadMeta {
+  const DownloadMeta({
+    this.posterUrl,
+    this.year,
+    this.overview,
+    this.runtimeSecs,
+  });
+
+  final String? posterUrl;
+  final String? year;
+  final String? overview;
+  final int? runtimeSecs;
+
+  /// Synopses are for a one-glance offline row, not an archive: two lines of
+  /// text, capped so a library of 200 episodes stays kilobytes.
+  String? get trimmedOverview {
+    final o = overview?.trim();
+    if (o == null || o.isEmpty) return null;
+    return o.length <= 240 ? o : '${o.substring(0, 237)}…';
+  }
+}
+
 /// Start downloading a movie. Returns a short human status for a snackbar.
-Future<String> startMovieDownload(WidgetRef ref, StreamItem item) async {
+Future<String> startMovieDownload(
+  WidgetRef ref,
+  StreamItem item, {
+  DownloadMeta meta = const DownloadMeta(),
+}) async {
   final title = cleanTitle(item.name).title;
   final key = movieKey(item.name);
-  final iptv = (item.url.isNotEmpty && !item.url.startsWith('tmdb:'))
-      ? item.url
-      : null;
+  final iptv =
+      (item.url.isNotEmpty && !item.url.startsWith('tmdb:')) ? item.url : null;
   final r = await _resolveDownloadUrl(ref, title: title, iptvUrl: iptv);
   if (r == null) return 'No downloadable stream found for "$title".';
   await ref.read(downloadManagerProvider.notifier).enqueue(
@@ -497,6 +990,10 @@ Future<String> startMovieDownload(WidgetRef ref, StreamItem item) async {
         isEpisode: false,
         url: r.url,
         quality: r.quality,
+        year: meta.year,
+        posterUrl: meta.posterUrl ?? item.logo,
+        overview: meta.trimmedOverview,
+        runtimeSecs: meta.runtimeSecs,
       );
   return 'Downloading "$title" (${r.quality ?? 'auto'})…';
 }
@@ -509,6 +1006,7 @@ Future<String> startEpisodeDownload(
   required int season,
   required int episode,
   String? iptvUrl,
+  DownloadMeta meta = const DownloadMeta(),
 }) async {
   final show = cleanTitle(showName).title;
   final key = epKey(showName, season, episode);
@@ -528,6 +1026,12 @@ Future<String> startEpisodeDownload(
         episode: episode,
         url: r.url,
         quality: r.quality,
+        showKey: titleKey(showName),
+        episodeTitle: episodeTitle,
+        year: meta.year,
+        posterUrl: meta.posterUrl,
+        overview: meta.trimmedOverview,
+        runtimeSecs: meta.runtimeSecs,
       );
   return 'Downloading S$season E$episode (${r.quality ?? 'auto'})…';
 }
