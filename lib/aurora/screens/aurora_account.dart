@@ -300,6 +300,26 @@ class _AuroraAccountScreenState extends ConsumerState<AuroraAccountScreen> {
     ]);
   }
 
+  /// The recovery when a device is signed in and healthy-looking but simply
+  /// has not received things other devices have. Resets the cursor and pulls
+  /// the account's complete current state.
+  Future<void> _repull() async {
+    setState(() => _status = 'Re-pulling the account…');
+    try {
+      final sync = await ref.read(syncServiceProvider.future);
+      await sync.repullEverything();
+      ref.invalidate(playlistsProvider);
+      await runSync(ref);
+      if (!mounted) return;
+      final sources = (await ref.read(repositoryProvider.future)).playlists();
+      final n = (await sources).length;
+      setState(() => _status =
+          n == 0 ? 'Done — the account carries no source.' : 'Done — $n source${n == 1 ? '' : 's'}.');
+    } catch (e) {
+      if (mounted) setState(() => _status = 'Could not reach the server.');
+    }
+  }
+
   Widget _signedInView() {
     final email = ref.watch(lumenEmailProvider).valueOrNull ?? '';
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -321,6 +341,14 @@ class _AuroraAccountScreenState extends ConsumerState<AuroraAccountScreen> {
           if (mounted) setState(() => _status = 'Done.');
         },
       ),
+      AuroraListRow(
+        icon: Icons.cloud_download_outlined,
+        title: 'Re-pull everything',
+        subtitle: 'Fetch the whole account again — sources, keys, progress, '
+            'favorites. Nothing local is deleted.',
+        onTap: _repull,
+      ),
+      const _SyncDiagnostics(),
       const AuroraSectionHeader('Pair a TV'),
       const Padding(
         padding: EdgeInsets.symmetric(horizontal: 4, vertical: 6),
@@ -424,5 +452,52 @@ class _DevicesList extends ConsumerWidget {
     if (d.inHours < 1) return '${d.inMinutes} min ago';
     if (d.inDays < 1) return '${d.inHours} h ago';
     return '${d.inDays} d ago';
+  }
+}
+
+
+/// What this device actually holds, in plain numbers.
+///
+/// Exists because "signed in, but nothing arrived" is indistinguishable from
+/// "signed in and up to date" from the outside — which is precisely the state
+/// that is hardest to report and hardest to debug remotely.
+class _SyncDiagnostics extends ConsumerWidget {
+  const _SyncDiagnostics();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return FutureBuilder<Map<String, Object?>>(
+      future: ref
+          .read(syncServiceProvider.future)
+          .then((s) => s.debugState()),
+      builder: (context, snap) {
+        final d = snap.data;
+        if (d == null) return const SizedBox(height: 8);
+        final at = (d['last_sync_at'] as int?) ?? 0;
+        final when = at == 0
+            ? 'never'
+            : _ago(DateTime.fromMillisecondsSinceEpoch(at));
+        final outbox = d['outbox'] as int? ?? 0;
+        final stuck = d['stuck'] as int? ?? 0;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(4, 10, 4, 2),
+          child: Text(
+            'Sources ${d['sources']} · last sync $when · '
+            'cursor ${d['cursor']} · epoch ${d['epoch']}'
+            '${outbox > 0 ? ' · $outbox queued' : ''}'
+            '${stuck > 0 ? ' · $stuck stuck' : ''}',
+            style: const TextStyle(color: Aurora.textFaint, fontSize: 11.5),
+          ),
+        );
+      },
+    );
+  }
+
+  static String _ago(DateTime t) {
+    final d = DateTime.now().difference(t);
+    if (d.inMinutes < 1) return 'just now';
+    if (d.inHours < 1) return '${d.inMinutes}m ago';
+    if (d.inDays < 1) return '${d.inHours}h ago';
+    return '${d.inDays}d ago';
   }
 }

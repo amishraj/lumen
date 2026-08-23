@@ -216,6 +216,56 @@ test('compaction: floor forces full resync; snapshot is as-of the watermark', as
   db.close();
 });
 
+test('full resync pages to completion — and needs the keyset echoed back',
+  async () => {
+    const db = freshDb();
+    // More than one page of distinct keys, plus a superseded row so
+    // compaction raises a floor and a stale cursor is forced into the
+    // snapshot path.
+    const n = PAGE_SIZE + 25;
+    for (let i = 0; i < n; i++) {
+      await push(db, 'devA', [prog(`movie:t${String(i).padStart(4, '0')}`, i, NOW - 90000 + i)]);
+    }
+    await push(db, 'devA', [prog('movie:t0000', 42, NOW - 40)]); // supersede one
+    runBatch(db, compactionStatements(U));
+    const fullCursor = db.prepare(
+      'SELECT MAX(seq) AS m FROM changes WHERE user_id=?').get(U).m;
+
+    // What the client MUST do: carry (ns, k) forward. This is the loop that
+    // was missing — the shipped client sent neither full_cursor nor
+    // full_after, so every request re-ran the identical query, `more` stayed
+    // true, and the walk never left page one. A device in this state looked
+    // signed in and healthy while receiving nothing past that first page.
+    const seen = new Map();
+    let after = null;
+    let pages = 0;
+    for (;;) {
+      if (++pages > 50) assert.fail('snapshot walk did not terminate');
+      const st = fullPage(U, fullCursor, after?.ns, after?.k);
+      const page = db.prepare(st.sql).all(bindArgs(st.params));
+      const more = page.length > PAGE_SIZE;
+      const rows = more ? page.slice(0, PAGE_SIZE) : page;
+      for (const r of rows) seen.set(`${r.ns}:${r.k}`, r);
+      if (!more) break;
+      const last = rows[rows.length - 1];
+      after = { ns: last.ns, k: last.k };
+    }
+
+    assert.ok(pages > 1, 'the fixture really does span multiple pages');
+    assert.equal(seen.size, n, 'every current doc arrives exactly once');
+    assert.equal(JSON.parse(seen.get('prog:movie:t0000').v).p, 42,
+      'the surviving row is the newest one, not the superseded one');
+
+    // And the failure it replaces: not echoing the keyset never advances.
+    const a = db.prepare(fullPage(U, fullCursor, null, null).sql)
+      .all(bindArgs(fullPage(U, fullCursor, null, null).params));
+    const b = db.prepare(fullPage(U, fullCursor, null, null).sql)
+      .all(bindArgs(fullPage(U, fullCursor, null, null).params));
+    assert.deepEqual(a.map((r) => r.k), b.map((r) => r.k),
+      'without full_after the server hands back the same page forever');
+    db.close();
+  });
+
 test('force mode overrides newer server rows (upload-this-device)', async () => {
   const db = freshDb();
   await push(db, 'devA', [prog('movie:x', 999, NOW - 10)]); // newer on server

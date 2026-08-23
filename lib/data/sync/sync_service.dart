@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io' show HttpDate;
 
 import 'package:dio/dio.dart';
-import 'package:sqflite/sqflite.dart' show ConflictAlgorithm;
+import 'package:sqflite/sqflite.dart' show ConflictAlgorithm, Sqflite;
 
 import '../db/app_database.dart';
 import '../models/models.dart';
@@ -76,7 +76,18 @@ class SyncService {
       var anyChange = false;
       var more = true;
       var first = true;
+      // Snapshot-walk state. The server pages the full resync by KEYSET
+      // (ns, k), not by cursor, so the continuation has to be echoed back in
+      // the next request body — see the `full` branch below for what happened
+      // when it wasn't.
+      int? fullCursor;
+      Map<String, Object?>? fullAfter;
+      // Hard stop on pages per round. Nothing legitimate needs this many; it
+      // exists so a protocol mismatch can only ever cost one slow sync
+      // instead of an endless request loop on someone's phone.
+      var pages = 0;
       while (more) {
+        if (++pages > 500) break;
         // Coalesced outbox rows (only on the first page — later pages are
         // pull-only so a slow loop can't re-send).
         final outbox = first
@@ -104,6 +115,8 @@ class SyncService {
             'epoch': epoch,
             'device_id': await _repo.getSetting('lumen_device_id'),
             'ops': ops,
+            if (fullCursor != null) 'full_cursor': fullCursor,
+            if (fullAfter != null) 'full_after': fullAfter,
             if (forceComplete && !more) 'force_complete': true,
             if (forceComplete) 'force_complete': true,
           }),
@@ -181,13 +194,35 @@ class SyncService {
         if (stats.sources) sourcesChanged = true;
 
         if (d['full'] == true) {
-          // Compaction outran our cursor: walk the snapshot, then adopt the
-          // watermark. full_after cursors the keyset pagination.
+          // Compaction outran our cursor: walk the snapshot as of
+          // `full_cursor`, keyset-paged by `full_after`, then adopt the
+          // watermark as the ordinary cursor.
+          //
+          // Both continuation fields have to go back in the NEXT request or
+          // the server re-runs the identical query. That is what shipped: the
+          // client stored neither, so a device whose cursor fell below the
+          // compaction floor re-requested page one forever — `more` stayed
+          // true, the cursor was never adopted, and the walk never reached
+          // the pages holding the rest of the account. Every later sync did
+          // the same thing again. The device looked signed in and healthy and
+          // silently never received anything past the first page.
           more = d['more'] == true;
-          if (!more) {
-            await _setSyncState('cursor', '${d['full_cursor'] ?? 0}');
+          fullCursor = (d['full_cursor'] as num?)?.toInt() ?? fullCursor;
+          final after = d['full_after'];
+          fullAfter = after is Map
+              ? {'ns': '${after['ns']}', 'k': '${after['k']}'}
+              : null;
+          if (more && fullAfter == null) {
+            // The server says there is more but gave us nothing to resume
+            // from; repeating the request would spin. Stop and let the next
+            // round retry from the same place.
+            break;
           }
-          // (keyset continuation rides the next request's body)
+          if (!more) {
+            await _setSyncState('cursor', '${fullCursor ?? 0}');
+            await _setSyncState(
+                'last_sync_at', '${DateTime.now().millisecondsSinceEpoch}');
+          }
           continue;
         }
 
@@ -210,6 +245,45 @@ class SyncService {
     } finally {
       _running = false;
     }
+  }
+
+  /// What this device believes about the account, for the Account screen's
+  /// diagnostics. Every value is local — safe to read offline.
+  Future<Map<String, Object?>> debugState() async {
+    final db = _repo.db.db;
+    final outbox = Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM sync_outbox')) ??
+        0;
+    final stuck = Sqflite.firstIntValue(await db
+            .rawQuery('SELECT COUNT(*) FROM sync_outbox WHERE attempts>=25')) ??
+        0;
+    return {
+      'cursor': await _syncState('cursor') ?? '0',
+      'epoch': await _syncState('epoch') ?? '0',
+      'last_sync_at': int.tryParse(await _syncState('last_sync_at') ?? '') ?? 0,
+      'outbox': outbox,
+      'stuck': stuck,
+      'sources': (await _repo.playlists()).length,
+    };
+  }
+
+  /// Re-pull the entire account from scratch.
+  ///
+  /// Resets the cursor to zero, which is not merely "start earlier" — a
+  /// zero cursor takes the ordinary change-log path instead of the
+  /// compaction-snapshot path, and after compaction the change log holds
+  /// exactly one live row per key. So it is the one request guaranteed to
+  /// return the account's complete current state in pages that always
+  /// advance. Local data is untouched: every doc still goes through the same
+  /// last-write-wins apply as any other pull.
+  Future<bool> repullEverything() async {
+    await _setSyncState('cursor', '0');
+    // A stale epoch would 409 the first request; the retry inside pushPull
+    // adopts the server's, so this only saves a round trip.
+    await _setSyncState('epoch', await _repo.getSetting('lumen_epoch') ?? '0');
+    await _repo.db.db
+        .rawUpdate('UPDATE sync_outbox SET attempts=0 WHERE attempts>=25');
+    return pushPull();
   }
 
   /// First sign-in on a device with existing data: seed the outbox with ALL
