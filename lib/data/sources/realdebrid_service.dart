@@ -224,10 +224,18 @@ class RealDebridService {
   }
 
   /// Fetch cached streams for a title and return the smart default pick.
+  ///
+  /// [preferLike] is the release label of what the user was JUST watching (the
+  /// previous episode). When given, a release from the same team/service wins
+  /// over the generic smart pick — see [pickLike].
   Future<RdStream?> bestStream(String imdbId,
-          {int? season, int? episode}) async =>
-      pickBest(await streams(imdbId, season: season, episode: episode),
-          isEpisode: season != null && episode != null);
+      {int? season, int? episode, String? preferLike}) async {
+    final list = await streams(imdbId, season: season, episode: episode);
+    final isEpisode = season != null && episode != null;
+    return preferLike == null || preferLike.isEmpty
+        ? pickBest(list, isEpisode: isEpisode)
+        : pickLike(list, preferLike, isEpisode: isEpisode);
+  }
 
   /// The smart default among candidate streams: a 1080p, non-junk release
   /// inside a sane size band — big enough that the bitrate isn't starved
@@ -247,21 +255,148 @@ class RealDebridService {
           RegExp(r'\bsubs?\b').hasMatch(l);
     }
 
+    final pool = _sanePool(list, isEpisode: isEpisode);
+    for (final s in pool.take(8)) {
+      if (hasEnglishSubs(s)) return s;
+    }
+    return pool.first;
+  }
+
+  /// The candidates worth considering at all: 1080p if any exist, then inside
+  /// a quality-floor / speed-ceiling size band. Shared by every picker so
+  /// "prefer what played last time" can never talk anyone into a 40 GB remux
+  /// or a 700 MB block of mush.
+  static List<RdStream> _sanePool(List<RdStream> list,
+      {required bool isEpisode}) {
     // streams() already sorts best-quality-then-smallest.
     final hd = list.where((s) => s.quality == '1080p').toList();
-    var pool = hd.isNotEmpty ? hd : list;
-    // Quality floor / speed ceiling (MB). Unknown sizes stay eligible.
+    final pool = hd.isNotEmpty ? hd : list;
     final minMb = isEpisode ? 250 : 1200;
     final maxMb = isEpisode ? 3000 : 9000;
     final band = pool
         .where((s) =>
             s.sizeMb == null || (s.sizeMb! >= minMb && s.sizeMb! <= maxMb))
         .toList();
-    if (band.isNotEmpty) pool = band;
-    for (final s in pool.take(8)) {
-      if (hasEnglishSubs(s)) return s;
+    return band.isNotEmpty ? band : pool;
+  }
+
+  /// Pick the release most like [previous] — the one the user was watching a
+  /// minute ago.
+  ///
+  /// Episode two of a binge resolving to a different release than episode one
+  /// is a visible, annoying change: different encode, different loudness,
+  /// often different subtitle timing, sometimes a different audio language
+  /// order. Nothing was wrong with either pick in isolation; they just weren't
+  /// the same. So the previous release's fingerprint — team first, then
+  /// streaming service, source, codec, audio — biases the next one.
+  ///
+  /// Strictly a tie-breaker WITHIN [_sanePool]: if nothing resembles the last
+  /// release (a season where every episode comes from a different team), this
+  /// is exactly [pickBest].
+  static RdStream? pickLike(List<RdStream> list, String? previous,
+      {bool isEpisode = false}) {
+    if (list.isEmpty) return null;
+    final want = releaseSignature(previous ?? '');
+    if (want.isEmpty) return pickBest(list, isEpisode: isEpisode);
+    final pool = _sanePool(list, isEpisode: isEpisode);
+    RdStream? best;
+    var bestScore = 0;
+    for (final s in pool) {
+      final score = _similarity(want, releaseSignature(s.label));
+      // Strictly greater: pool order is already best-first, so an equal score
+      // leaves the better-ranked candidate in place.
+      if (score > bestScore) {
+        bestScore = score;
+        best = s;
+      }
     }
-    return pool.first;
+    return best ?? pickBest(list, isEpisode: isEpisode);
+  }
+
+  /// Release-name tags worth matching on, most identifying first.
+  static const _services = {
+    'amzn', 'nf', 'dsnp', 'atvp', 'hmax', 'hulu', 'pcok', 'stan', 'itv',
+    'bbc', 'crav', 'pmtp', 'sho', 'red', 'ma',
+  };
+  // Ordered most-specific-first — `web-dl` before `web`, `dts-hd` before
+  // `dts` — because these are matched as substrings, not tokens.
+  static const _sources = [
+    'web-dl', 'webdl', 'webrip', 'blu-ray', 'bluray', 'brrip', 'bdrip',
+    'hdtv', 'dvdrip', 'remux', 'web',
+  ];
+  static const _codecs = [
+    'x264', 'h.264', 'h264', 'x265', 'h.265', 'h265', 'hevc', 'av1', 'avc',
+  ];
+  static const _audio = [
+    'atmos', 'truehd', 'dts-hd', 'ddp5.1', 'ddp2.0', 'dd5.1', 'eac3', 'ac3',
+    'dts', 'aac', 'flac', 'opus',
+  ];
+
+  /// Fingerprint of a release name: `{group, service, source, codec, audio}`,
+  /// only for the parts it actually declares. Empty for a name that says
+  /// nothing useful — which is the signal to fall back to the generic pick.
+  static Map<String, String> releaseSignature(String label) {
+    final out = <String, String>{};
+    if (label.trim().isEmpty) return out;
+    final lower = label.toLowerCase();
+    // The scene/p2p group is the tail after the final dash — the single most
+    // identifying part of a name, and the one that actually predicts "this
+    // will look and sound like the last one".
+    final tail = RegExp(r'-([a-z0-9]{2,15})\s*$').firstMatch(lower);
+    if (tail != null) {
+      final g = tail.group(1)!;
+      // Not a group: a bare resolution/codec/year that happened to follow a
+      // dash (…-1080p, …-x264, …-2019).
+      if (!_codecs.contains(g) &&
+          !_sources.contains(g) &&
+          !RegExp(r'^(\d{3,4}p|\d{4}|s\d+e\d+)$').hasMatch(g)) {
+        out['group'] = g;
+      }
+    }
+    // Whole tokens only, so `nf` matches the ".NF." tag and never the "nf"
+    // sitting inside a word of the title.
+    final tokens = lower.split(RegExp(r'[^a-z0-9]+')).toSet();
+    for (final key in _services) {
+      if (tokens.contains(key)) {
+        out['service'] = key;
+        break;
+      }
+    }
+    // These carry punctuation of their own (web-dl, h.264, ddp5.1), so they
+    // are matched against the name rather than its tokens. Vocabularies are
+    // ordered most-specific-first: `web-dl` must win before the bare `web`,
+    // and `dts-hd` before `dts`.
+    String? firstIn(List<String> vocab) {
+      for (final key in vocab) {
+        if (lower.contains(key)) return key;
+      }
+      return null;
+    }
+
+    final source = firstIn(_sources);
+    if (source != null) out['source'] = source.replaceAll('-', '');
+    final codec = firstIn(_codecs);
+    if (codec != null) out['codec'] = codec.replaceAll('.', '');
+    final audio = firstIn(_audio);
+    if (audio != null) out['audio'] = audio.replaceAll('-', '');
+    return out;
+  }
+
+  /// How much [have] looks like [want]. Weighted by how much each part
+  /// actually predicts "same viewing experience".
+  static int _similarity(Map<String, String> want, Map<String, String> have) {
+    const weight = {
+      'group': 6,
+      'service': 3,
+      'source': 2,
+      'codec': 1,
+      'audio': 1,
+    };
+    var score = 0;
+    for (final e in want.entries) {
+      if (have[e.key] == e.value) score += weight[e.key] ?? 0;
+    }
+    return score;
   }
 
   /// Pick a stream for DOWNLOADING at a target size/fidelity tier.

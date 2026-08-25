@@ -126,7 +126,10 @@ class AuroraIconButton extends StatelessWidget {
     final btn = AuroraFocusable(
       autofocus: autofocus,
       focusNode: focusNode,
-      radius: 40,
+      // The button below is a circle at every size — so is its ring. A corner
+      // radius could only match one size, and at the player's 42px play/pause
+      // glyph it drew a squircle around a round button.
+      circle: true,
       scale: 1.08,
       onLeft: onLeft,
       onRight: onRight,

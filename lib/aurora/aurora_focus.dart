@@ -46,6 +46,78 @@ bool auroraUpToNav(FocusNode from) {
   return true;
 }
 
+/// Scroll a virtualised list until [target] exists, park it, and hand it the
+/// remote.
+///
+/// Two things had to happen and only the first one did. A `SliverList` has not
+/// built a card a hundred rows below the viewport, so [GlobalKey.currentContext]
+/// is null on the first frame and `ensureVisible` has nothing to aim at — hence
+/// the walk: page down until the card exists, then let ensureVisible do the
+/// final, animated placement. And a page that scrolls somewhere without moving
+/// focus there is, on a remote, a page that scrolled nowhere: the ring stays on
+/// whatever autofocused at the top, now off screen, and OK activates that
+/// instead. So the placement is followed through to a focus request.
+///
+/// Focus is requested only after the scroll settles. [AuroraFocusable] runs its
+/// own reveal-glide when it gains focus, and asking mid-animation makes that
+/// glide recompute from a moving position and fight this placement; once the
+/// card is parked it sees it comfortably visible and no-ops. Only in
+/// remote/keyboard mode — under a thumb the ring is suppressed anyway and
+/// moving focus quietly has no upside.
+///
+/// [alive] is checked before every step and again before the focus request, so
+/// a disposed page, or one the user has since taken charge of, stops the walk.
+/// Bounded by [maxSteps] and by the scroll position refusing to move, so it
+/// always terminates — including on a list where the card never materialises.
+void auroraRevealAndFocus({
+  required ScrollController controller,
+  required GlobalKey target,
+  required FocusNode focus,
+  required bool Function() alive,
+  double alignment = 0.25,
+  Duration duration = const Duration(milliseconds: 420),
+  int maxSteps = 40,
+  int step = 0,
+}) {
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (!alive() || !controller.hasClients) return;
+    final ctx = target.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(ctx,
+              duration: duration, curve: Curves.easeOutCubic, alignment: alignment)
+          .whenComplete(() {
+        if (!alive() || !InputMode.keyboard.value) return;
+        // Gone again — the user scrolled it out of the viewport during the
+        // animation and the card was recycled. Leave focus where it is.
+        if (target.currentContext == null || !focus.canRequestFocus) return;
+        focus.requestFocus();
+      });
+      return;
+    }
+    if (step >= maxSteps) return; // give up quietly rather than spin
+    final pos = controller.position;
+    final next = (pos.pixels + pos.viewportDimension * 0.8)
+        .clamp(0.0, pos.maxScrollExtent);
+    if (next <= pos.pixels) return; // already at the end — nothing below
+    controller.jumpTo(next);
+    auroraRevealAndFocus(
+      controller: controller,
+      target: target,
+      focus: focus,
+      alive: alive,
+      alignment: alignment,
+      duration: duration,
+      maxSteps: maxSteps,
+      step: step + 1,
+    );
+  });
+  // A post-frame callback does not, by itself, cause a frame. Called from a
+  // build (the normal case) one is already running; called from anywhere else
+  // — a button, a test — the walk would sit in the queue until something
+  // unrelated repainted. No-op mid-frame, by design.
+  WidgetsBinding.instance.ensureVisualUpdate();
+}
+
 /// Aurora's single focus primitive. Every interactive surface in the new
 /// experience goes through this so the whole app speaks one focus language:
 /// a white ring, a gentle lift and a soft drop shadow — Apple TV-style —
@@ -62,6 +134,7 @@ class AuroraFocusable extends StatefulWidget {
     this.autofocus = false,
     this.focusNode,
     this.radius = 14,
+    this.circle = false,
     this.scale = 1.05,
     this.ring = true,
     this.onLeft,
@@ -81,6 +154,14 @@ class AuroraFocusable extends StatefulWidget {
   final bool autofocus;
   final FocusNode? focusNode;
   final double radius;
+
+  /// The surface being wrapped is a circle, so the ring must be one too.
+  ///
+  /// A corner radius cannot describe a circle at every size: a 40px radius
+  /// reads as round on a 40px chip and as a squircle on the 86px play/pause
+  /// button, so the ring and the button it traces visibly disagreed. A real
+  /// [BoxShape.circle] is concentric with the child at any size.
+  final bool circle;
   final double scale;
 
   /// Set false when the surface draws its own focus treatment (e.g. tabs).
@@ -256,7 +337,12 @@ class _AuroraFocusableState extends State<AuroraFocusable> {
                       duration: const Duration(milliseconds: 160),
                       curve: Curves.easeOutCubic,
                       decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(widget.radius),
+                        shape: widget.circle
+                            ? BoxShape.circle
+                            : BoxShape.rectangle,
+                        borderRadius: widget.circle
+                            ? null
+                            : BorderRadius.circular(widget.radius),
                         border: Border.all(
                           color: hi ? Colors.white : Colors.transparent,
                           width: 2.4,

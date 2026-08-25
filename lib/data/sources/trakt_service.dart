@@ -599,6 +599,43 @@ class TraktService {
     } catch (_) {/* the local DB failing is beyond rescue here */}
   }
 
+  /// Enqueue a resume checkpoint, replacing any earlier one for the same item.
+  ///
+  /// Watch a downloaded season on a flight and every episode close would
+  /// otherwise leave its own row; worse, pausing the same episode five times
+  /// would queue five checkpoints and replay them in order, so Trakt would
+  /// land on whichever was oldest-but-last. Only the newest position for an
+  /// item is worth sending, so the previous one is dropped here.
+  Future<void> _enqueueCheckpoint(Map<String, dynamic> op) async {
+    await _dropQueuedCheckpoints(op);
+    await _enqueue(op);
+  }
+
+  /// Delete every queued `progress` row describing the same item as [op].
+  ///
+  /// Also runs before a queued *watch*: once the episode is finished, a
+  /// half-way checkpoint for it is noise, and replaying one after the history
+  /// write would put a resume point back on something already watched.
+  Future<void> _dropQueuedCheckpoints(Map<String, dynamic> op) async {
+    try {
+      for (final row in await _repo.db.outboxAll(limit: 400)) {
+        Map<String, dynamic> old;
+        try {
+          old = Map<String, dynamic>.from(jsonDecode(row.payload) as Map);
+        } catch (_) {
+          continue;
+        }
+        if (old['op'] != 'progress') continue;
+        if (old['title'] != op['title'] ||
+            old['season'] != op['season'] ||
+            old['episode'] != op['episode']) {
+          continue;
+        }
+        await _repo.db.outboxDelete(row.id);
+      }
+    } catch (_) {/* coalescing is an optimisation, never a precondition */}
+  }
+
   bool _flushing = false;
 
   /// Outcome of replaying one queued op.
@@ -616,39 +653,68 @@ class TraktService {
   Future<void> flushOutbox() async {
     if (_flushing || !await isConnected()) return;
     _flushing = true;
+    _playbackDirty = false;
     try {
-      final rows = await _repo.db.outboxAll();
-      for (final row in rows) {
-        Map<String, dynamic> op;
-        try {
-          op = Map<String, dynamic>.from(jsonDecode(row.payload) as Map);
-        } catch (_) {
-          await _repo.db.outboxDelete(row.id); // corrupt — drop
-          continue;
-        }
-        final outcome = await _executeOp(op);
-        if (outcome == _opDone) {
-          await _repo.db.outboxDelete(row.id);
-        } else if (outcome == _opRetry) {
-          if (row.attempts >= 5) {
-            await _repo.db.outboxDelete(row.id);
-          } else {
-            await _repo.db.outboxBumpAttempts(row.id);
+      // Paged, because a queue can be much longer than one page: a fortnight
+      // of downloads watched offline is a hundred writes, and draining 50 of
+      // them per network event meant the rest waited for a trigger that might
+      // not come. Only a page that emptied COMPLETELY advances to the next —
+      // otherwise a page of stuck rows would be re-read forever.
+      const page = 50;
+      for (var round = 0; round < 20; round++) {
+        final rows = await _repo.db.outboxAll(limit: page);
+        if (rows.isEmpty) break;
+        var cleared = 0;
+        var stop = false;
+        for (final row in rows) {
+          Map<String, dynamic> op;
+          try {
+            op = Map<String, dynamic>.from(jsonDecode(row.payload) as Map);
+          } catch (_) {
+            await _repo.db.outboxDelete(row.id); // corrupt — drop
+            cleared++;
+            continue;
           }
-          // fall through to the next row — this failure is op-specific
-        } else {
-          if (row.attempts >= 25) {
+          final outcome = await _executeOp(op);
+          if (outcome == _opDone) {
             await _repo.db.outboxDelete(row.id);
+            cleared++;
+          } else if (outcome == _opRetry) {
+            if (row.attempts >= 5) {
+              await _repo.db.outboxDelete(row.id);
+              cleared++;
+            } else {
+              await _repo.db.outboxBumpAttempts(row.id);
+            }
+            // fall through to the next row — this failure is op-specific
           } else {
-            await _repo.db.outboxBumpAttempts(row.id);
+            if (row.attempts >= 25) {
+              await _repo.db.outboxDelete(row.id);
+              cleared++;
+            } else {
+              await _repo.db.outboxBumpAttempts(row.id);
+            }
+            stop = true; // offline — stop hammering, retry next flush
+            break;
           }
-          break; // offline — stop hammering, retry next flush
         }
+        if (stop || cleared < rows.length || rows.length < page) break;
+      }
+      // One invalidation for the whole flush, not one per checkpoint: the
+      // callers that follow a flush with a snapshot refresh would otherwise
+      // re-fetch /sync/playback once per replayed row.
+      if (_playbackDirty) {
+        _playbackDirty = false;
+        await _repo.setSetting('trakt:cache:playback', null);
       }
     } catch (_) {/* next flush retries */} finally {
       _flushing = false;
     }
   }
+
+  /// A queued resume checkpoint reached Trakt during this flush, so the cached
+  /// playback snapshot (what Continue Watching reads) is a position behind.
+  bool _playbackDirty = false;
 
   /// Execute one queued op. Ids are resolved at REPLAY time (the enqueue may
   /// have happened fully offline, when no search was possible).
@@ -728,6 +794,8 @@ class TraktService {
         return await _postEpisodes(title, pairs, watched: op['watched'] == true)
             ? _opDone
             : _opRetry;
+      case 'progress':
+        return _replayCheckpoint(op, title: title, isShow: isShow, year: year);
       case 'watchlist':
         return await _postWatchlist(title,
                 year: year, isShow: isShow, inList: op['inList'] == true)
@@ -735,6 +803,70 @@ class TraktService {
             : _opRetry;
     }
     return _opDone; // unknown op — drop
+  }
+
+  /// Replay one queued resume checkpoint as a pause scrobble.
+  ///
+  /// A resume point may only ever move FORWARD in time. Two rules keep a
+  /// checkpoint that sat in the queue from rewriting history: it is dropped
+  /// once it is a fortnight old (by then it describes a session nobody is
+  /// coming back to), and it is dropped if Trakt already holds a newer
+  /// position for the same item — which is what you get when the phone
+  /// watched an episode offline and the TV then watched past it online.
+  Future<int> _replayCheckpoint(
+    Map<String, dynamic> op, {
+    required String title,
+    required bool isShow,
+    int? year,
+  }) async {
+    final pct = (op['progress'] as num?)?.toDouble() ?? 0;
+    if (pct < 1 || pct > 95) return _opDone; // Trakt would ignore it anyway
+    final season = (op['season'] as num?)?.toInt();
+    final episode = (op['episode'] as num?)?.toInt();
+    if (isShow && (season == null || episode == null)) return _opDone;
+
+    final at = DateTime.tryParse('${op['at'] ?? ''}');
+    if (at != null &&
+        DateTime.now().toUtc().difference(at.toUtc()) >
+            const Duration(days: 14)) {
+      return _opDone; // too old to be anyone's resume point
+    }
+    if (at != null && await _traktHasNewerPoint(title, isShow, season, episode, at)) {
+      return _opDone; // another device has already moved past this
+    }
+
+    final ids = await idsFor(title, year: year, isShow: isShow);
+    if (ids == null) return _opRetry; // no Trakt match (yet)
+    final status = await _authPostStatus('$_api/scrobble/pause', {
+      'progress': pct,
+      if (!isShow) 'movie': {'ids': ids},
+      if (isShow) 'show': {'ids': ids},
+      if (isShow) 'episode': {'season': season, 'number': episode},
+    });
+    if (status == null) return _opOffline;
+    if (status >= 200 && status < 300 || status == 409) {
+      _playbackDirty = true;
+      return _opDone;
+    }
+    return status >= 500 ? _opOffline : _opRetry;
+  }
+
+  /// Does Trakt already hold a resume point for this item stamped after [at]?
+  /// Best-effort and cache-backed: a miss here only means we send a checkpoint
+  /// that a later one supersedes, which is the same outcome as before.
+  Future<bool> _traktHasNewerPoint(
+      String title, bool isShow, int? season, int? episode, DateTime at) async {
+    try {
+      final needle = title.toLowerCase();
+      for (final p in await playback()) {
+        if (p.isShow != isShow) continue;
+        if (isShow && (p.season != season || p.episode != episode)) continue;
+        final t = p.item.title.toLowerCase();
+        if (t.isEmpty || !(needle.contains(t) || t.contains(needle))) continue;
+        if (p.pausedAt > at.millisecondsSinceEpoch) return true;
+      }
+    } catch (_) {/* unknown — send it */}
+    return false;
   }
 
   /// Force-refresh the snapshots behind the home rows (resume points, watched
@@ -1654,11 +1786,19 @@ class TraktService {
   /// stop. Trakt records the exact progress: a `stop` below 80% is stored as
   /// a paused checkpoint (shows at that timestamp in continue watching); at or
   /// above 80% the play is scrobbled as watched. Shows require the episode's
-  /// season+number. Never throws into playback — but a WATCHED play (a stop at
-  /// >=80%) that fails to send is queued as a history write and replayed
-  /// later, so a flaky connection or expired token can't lose the watch.
-  /// start/pause scrobbles stay fire-and-forget: replaying a stale "watching
-  /// now" hours later would corrupt the user's live state.
+  /// season+number. Never throws into playback.
+  ///
+  /// Nothing a `stop` or a `pause` carries is allowed to evaporate because the
+  /// device was offline — which is the normal state for a downloaded episode
+  /// watched on a plane, and a real risk for the periodic checkpoints a long
+  /// film sends on a flaky link. A WATCHED play (>=80%) queues a history
+  /// write; every other stop or pause queues a resume checkpoint, coalesced so
+  /// an hour of checkpoints is one row, not thirty. Both replay on the next
+  /// flush, so the session reaches Trakt — and every other device — the moment
+  /// there's a network again.
+  ///
+  /// `start` stays fire-and-forget: replaying a stale "watching now" hours
+  /// later would corrupt the user's live state.
   Future<void> scrobble(
     String action,
     String title, {
@@ -1692,22 +1832,38 @@ class TraktService {
             (status >= 200 && status < 300 || status == 409);
       }
     } catch (_) {/* fall through to the queue check */}
+    if (action != 'stop' && action != 'pause') return;
+    if (sent) {
+      // Connectivity just proved itself — drain anything queued earlier.
+      // This runs in BOTH experiences (classic + Aurora scrobble through
+      // this same service), so queued events never sit forever.
+      unawaited(flushOutbox());
+      return;
+    }
     if (isWatchedStop) {
-      if (!sent) {
-        await _enqueue({
-          'op': 'history_add',
-          'title': title,
-          'isShow': isShow,
-          'season': season,
-          'episode': episode,
-          'watched_at': DateTime.now().toUtc().toIso8601String(),
-        });
-      } else {
-        // Connectivity just proved itself — drain anything queued earlier.
-        // This runs in BOTH experiences (classic + Aurora scrobble through
-        // this same service), so queued events never sit forever.
-        unawaited(flushOutbox());
-      }
+      final op = {
+        'op': 'history_add',
+        'title': title,
+        'isShow': isShow,
+        'season': season,
+        'episode': episode,
+        'watched_at': DateTime.now().toUtc().toIso8601String(),
+      };
+      await _dropQueuedCheckpoints(op);
+      await _enqueue(op);
+    } else if (progressPct >= 1 && progressPct <= 95) {
+      // Part-watched: a resume point, not a watch. Queued so an offline
+      // session still lands in Continue Watching everywhere else. The bounds
+      // match [savePlayback] — Trakt drops a checkpoint outside them anyway.
+      await _enqueueCheckpoint({
+        'op': 'progress',
+        'title': title,
+        'isShow': isShow,
+        'season': season,
+        'episode': episode,
+        'progress': progressPct.clamp(0, 100),
+        'at': DateTime.now().toUtc().toIso8601String(),
+      });
     }
   }
 

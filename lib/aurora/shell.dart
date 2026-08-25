@@ -23,6 +23,8 @@ import 'pages/aurora_my_stuff.dart';
 import 'pages/aurora_search.dart';
 import 'pages/aurora_settings.dart';
 import 'pages/aurora_sports.dart';
+import 'player/aurora_player.dart';
+import 'player/playback_session.dart';
 import 'screens/aurora_downloads.dart';
 import 'widgets/aurora_bottom_nav.dart';
 import '../data/models/models.dart';
@@ -161,6 +163,68 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
     });
   }
 
+  bool _checkedRestore = false;
+
+  /// Re-open the player on whatever the app was killed in the middle of.
+  ///
+  /// The complaint this answers: pause an episode, walk away, come back to the
+  /// TV's screensaver — and by then Android has reclaimed the app, so exiting
+  /// the screensaver lands on Home with everything reloading and the thing you
+  /// were watching nowhere in sight. The player writes a restore record at
+  /// every checkpoint and deletes it in dispose, so a record surviving to here
+  /// means exactly one thing: that session was interrupted, not finished.
+  ///
+  /// Deliberately quiet — no prompt, no toast. It reopens paused on the frame
+  /// it left off, which is indistinguishable from the app having simply stayed
+  /// where it was.
+  Future<void> _restorePlayback() async {
+    if (!mounted) return;
+    try {
+      final repo = await ref.read(repositoryProvider.future);
+      final session = await readPlaybackSession(repo);
+      if (session == null || session.item == null || !mounted) return;
+      // Something already took the user somewhere else (a deep link, a tap
+      // during the boot frames). Their navigation wins; the record stays for
+      // the next launch.
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) return;
+      await Navigator.of(context).push(MaterialPageRoute(
+        builder: (_) => AuroraPlayerScreen.restore(session),
+      ));
+      if (!mounted) return;
+      ref.invalidate(continueWatchingProvider);
+      ref.invalidate(recentlyWatchedProvider);
+      ref.invalidate(progressFractionsProvider);
+    } catch (_) {/* nothing to restore is never an error */}
+  }
+
+  /// Drain everything that could not leave this device while it was offline,
+  /// then re-read what changed elsewhere in the meantime.
+  ///
+  /// Ordered: local writes go UP before remote state comes DOWN, or the pull
+  /// would hand back a snapshot that predates the watching just finished and
+  /// the rows would flip back for a beat.
+  Future<void> _onNetworkRegained() async {
+    try {
+      final sync = await ref.read(syncServiceProvider.future);
+      await sync.pushPull();
+    } catch (_) {/* the flush below is the part that matters most */}
+    if (!mounted) return;
+    try {
+      final svc = await ref.read(traktServiceProvider.future);
+      await svc.flushOutbox();
+      final changed = await svc.refreshHomeSnapshots();
+      if (!changed || !mounted) return;
+      final repo = await ref.read(repositoryProvider.future);
+      await repo.setSetting('trakt_watched_sync_at', '0');
+      ref.invalidate(continueWatchingProvider);
+      ref.invalidate(watchedIdsProvider);
+      ref.invalidate(progressFractionsProvider);
+      ref.invalidate(traktWatchlistProvider);
+      ref.invalidate(traktWatchedEpisodesProvider);
+    } catch (_) {/* the network flickered again — the next regain retries */}
+  }
+
   void _select(AuroraTab tab) {
     _navExpanded.value = true; // a tab switch always restores the full bar
     ref.read(auroraTabProvider.notifier).state = tab.index;
@@ -206,6 +270,15 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
 
   @override
   Widget build(BuildContext context) {
+    // The network coming back is the other half of offline playback. Watching
+    // a downloaded season on a flight queues every checkpoint and every
+    // finished episode locally; without this, that queue sat there until the
+    // next cold start, so the TV still offered episode 1 hours after the phone
+    // had finished the season. Landing = one flush, no user action.
+    ref.listen<bool>(isOnlineProvider, (was, now) {
+      if (now && was == false) unawaited(_onNetworkRegained());
+    });
+
     final tab = ref.watch(auroraTabProvider);
     final active = ref.watch(activePlaylistProvider);
     final compact = Aurora.isCompact(context);
@@ -239,6 +312,15 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
     // playlist re-sync below does — and gating them on one meant a
     // debrid-only phone whose sentinel source hadn't loaded yet spent the
     // whole session with stale Trakt state.
+    // Come back to what was playing. Checked once, on the first shell build:
+    // a record only exists when the player never got to close itself, which on
+    // a TV means the box killed the app out of its screensaver.
+    if (!_checkedRestore) {
+      _checkedRestore = true;
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => unawaited(_restorePlayback()));
+    }
+
     if (!_kickedOffSync) {
       _kickedOffSync = true;
       Future.delayed(const Duration(seconds: 2), () async {

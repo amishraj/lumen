@@ -13,6 +13,7 @@ import '../../data/models/models.dart';
 import '../../data/sources/opensubtitles_service.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/trakt_service.dart';
+import '../../state/connectivity.dart';
 import '../../state/live_quality.dart';
 import '../../state/downloads.dart';
 import '../../state/playback_engine.dart';
@@ -28,6 +29,7 @@ import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_image.dart';
 import '../widgets/aurora_panel.dart';
 import '../widgets/aurora_source_sheet.dart';
+import 'playback_session.dart';
 
 /// Structured identity of what's playing (for scrobbling + Real-Debrid switch).
 /// [episodes] holds (season, episode) per queue index for series; [iptvUrl] is
@@ -79,7 +81,34 @@ class AuroraPlayerScreen extends ConsumerStatefulWidget {
     this.startIndex = 0,
     this.playContext,
     this.resumeFraction,
+    this.restoredUrls,
   });
+
+  /// Re-open exactly what was playing when the app died — see
+  /// [PlaybackSession].
+  ///
+  /// Always comes back PAUSED, on the frame it was interrupted at, with the
+  /// controls up. Honouring "it was playing" instead would mean a launch that
+  /// starts making noise on its own, which is the wrong thing to do to someone
+  /// who may have force-quit deliberately; one press resumes.
+  factory AuroraPlayerScreen.restore(PlaybackSession s) => AuroraPlayerScreen(
+        item: s.item!,
+        queue: s.queue,
+        startIndex: s.index,
+        resumeFraction: s.fraction,
+        restoredUrls: s.urls,
+        playContext: AuroraPlayContext(
+          title: s.title ?? s.item!.name,
+          isShow: s.isShow,
+          episodes: s.episodes,
+          overviews: s.overviews,
+          iptvUrl: s.iptvUrl,
+          // Only true when there IS a stored link: it was resolved once
+          // already, so if it has expired since, the dead-link path drops it
+          // and resolves fresh rather than showing an error.
+          rememberedUrl: s.urls.containsKey(s.index),
+        ),
+      );
 
   final StreamItem item;
   final List<StreamItem>? queue;
@@ -90,12 +119,19 @@ class AuroraPlayerScreen extends ConsumerStatefulWidget {
   /// cross-device resume decide.
   final double? resumeFraction;
 
+  /// Already-resolved stream urls by queue index, from a restored session.
+  /// Non-null is also what marks this player AS a restore: it starts paused on
+  /// the exact frame it was interrupted at, rather than at the usual
+  /// resume-point band.
+  final Map<int, String>? restoredUrls;
+
   @override
   ConsumerState<AuroraPlayerScreen> createState() =>
       _AuroraPlayerScreenState();
 }
 
-class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
+class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
+    with WidgetsBindingObserver {
   Player get _player => PlaybackEngine.instance.player;
   VideoController get _controller => PlaybackEngine.instance.controller;
 
@@ -193,13 +229,31 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
   bool _unlockHintOn = false;
   Timer? _unlockHintTimer;
 
+  /// Latest level the finger has asked for, and whether a platform write is
+  /// already in flight. A drag emits dozens of values a second and each write
+  /// is an async channel round trip: awaiting them in order builds a queue
+  /// that finishes long after the finger stopped, which is what made the
+  /// screen lag behind the rail. Only ever ONE write is outstanding, and it
+  /// always carries the newest value — every superseded value is dropped.
+  double? _brightnessPending;
+  bool _brightnessWriting = false;
+
   Future<void> _setBrightness(double v) async {
     final nv = v.clamp(0.0, 1.0);
-    _brightness.value = nv;
+    _brightness.value = nv; // the rail tracks the finger with zero latency
     _brightnessTouched = true;
+    _brightnessPending = nv;
+    if (_brightnessWriting) return; // the in-flight write will pick this up
+    _brightnessWriting = true;
     try {
-      await ScreenBrightness.instance.setApplicationScreenBrightness(nv);
-    } catch (_) {/* platform without brightness control */}
+      while (_brightnessPending != null) {
+        final next = _brightnessPending!;
+        _brightnessPending = null;
+        await ScreenBrightness.instance.setApplicationScreenBrightness(next);
+      }
+    } catch (_) {/* platform without brightness control */} finally {
+      _brightnessWriting = false;
+    }
   }
 
   void _lockScreen() {
@@ -318,12 +372,30 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     if (widget.playContext?.rememberedUrl ?? false) {
       _usedRemembered.add(widget.startIndex);
     }
+    // A restored session brings its already-resolved links with it, so coming
+    // back costs no scrape at all. They are marked remembered so an expired
+    // one self-repairs through the dead-link path instead of erroring.
+    final restored = widget.restoredUrls;
+    if (restored != null) {
+      _urlOverrides.addAll(restored);
+      _usedRemembered.addAll(restored.keys);
+      _pausePending = true;
+    }
+    // The app going out of sight is the last moment a doomed process reliably
+    // gets — on a TV, usually the screensaver starting.
+    WidgetsBinding.instance.addObserver(this);
     _init();
     _resetHideTimer();
     // Seed the brightness rail with the device's current level (phones only —
     // harmless no-op elsewhere, the rail simply never shows).
     if (defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS) {
+      // Turn the plugin's animation OFF first. It defaults to ON, and "on"
+      // means every set ramps to the target over a FULL SECOND in ~1% steps
+      // driven off a background operation queue. Under a drag that reads as
+      // brightness arriving in lumps, a beat behind the finger — the control
+      // centre feel needs the value applied the instant it is asked for.
+      ScreenBrightness.instance.setAnimate(false).catchError((_) {});
       ScreenBrightness.instance.application.then((v) {
         if (mounted) _brightness.value = v.clamp(0.0, 1.0);
       }).catchError((_) {});
@@ -457,12 +529,26 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
   /// Per-queue-index URL overrides from the in-player source switch.
   final Map<int, String> _urlOverrides = {};
 
+  /// A restored session has to land on its own frame before it stops — set at
+  /// construction, cleared by the first position event that follows the resume
+  /// seek.
+  bool _pausePending = false;
+
+  /// True when this screen is a restored session rather than a fresh play.
+  bool get _restored => widget.restoredUrls != null;
+
   /// Indices playing a REMEMBERED link (stored last-played choice) — eligible
   /// for the drop-memory-and-resolve-fresh recovery when the link is dead.
   final Set<int> _usedRemembered = {};
 
   /// Indices that already did the one-shot fresh re-resolve (no retry loops).
   final Set<int> _freshRetried = {};
+
+  /// Release label of the stream currently playing — handed to the resolver
+  /// for the NEXT episode so a binge keeps the same release team, service and
+  /// encode instead of changing look and loudness between episodes. Null until
+  /// something debrid-resolved has actually played.
+  String? _preferLabel;
   bool _recovering = false;
 
   /// Stable stream_choice key for queue index [i]: episodeKey for an
@@ -519,10 +605,13 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
       final svc = await ref.read(realDebridServiceProvider.future);
       final best = await svc
           .bestStream(imdb,
-              season: isShow ? season : null, episode: isShow ? episode : null)
+              season: isShow ? season : null,
+              episode: isShow ? episode : null,
+              preferLike: _preferLabel)
           .timeout(const Duration(seconds: 15));
       if (best == null || !mounted) return false;
       _urlOverrides[_index] = best.url;
+      _preferLabel = best.label;
       _usedRemembered.remove(_index);
       _persistChoice(_index, best.url, label: best.label, quality: best.quality);
       return true;
@@ -588,6 +677,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     // lookup falls back to the IPTV episode url quickly.
     await _maybeResolveDebrid();
     await _load();
+    _restartCheckpointClock();
     if (_rate != 1.0) {
       if (mounted) setState(() => _rate = 1.0);
       unawaited(_player.setRate(1.0));
@@ -625,10 +715,15 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
         if (choice != null && choice.url.isNotEmpty) {
           _urlOverrides[_index] = choice.url;
           _usedRemembered.add(_index);
+          _preferLabel = choice.label ?? _preferLabel;
           return;
         }
       } catch (_) {/* fall through to a fresh resolve */}
     }
+    // Nothing remembered for THIS episode, so take the shape of the one
+    // before it: opening a show on episode five should still inherit what
+    // episode four actually played last night, not start from scratch.
+    await _seedPreferredRelease();
     bool rdOn;
     try {
       rdOn = await ref.read(rdEnabledProvider.future);
@@ -643,14 +738,30 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
       if (imdb == null) return;
       final svc = await ref.read(realDebridServiceProvider.future);
       final best = await svc
-          .bestStream(imdb, season: se.$1, episode: se.$2)
+          .bestStream(imdb,
+              season: se.$1, episode: se.$2, preferLike: _preferLabel)
           .timeout(const Duration(seconds: 8));
       if (best != null && mounted) {
         _urlOverrides[_index] = best.url;
+        _preferLabel = best.label;
         _persistChoice(_index, best.url,
             label: best.label, quality: best.quality);
       }
     } catch (_) {/* fall back to the IPTV episode url */}
+  }
+
+  /// Adopt the previous episode's release as the preference, when this player
+  /// has not resolved one of its own yet.
+  Future<void> _seedPreferredRelease() async {
+    if (_preferLabel != null || _index <= 0) return;
+    final prev = _choiceKeyAt(_index - 1);
+    if (prev == null) return;
+    try {
+      final repo = await ref.read(repositoryProvider.future);
+      final choice = await repo.db.getStreamChoice(prev);
+      final label = choice?.label;
+      if (label != null && label.isNotEmpty) _preferLabel = label;
+    } catch (_) {/* no preference is a fine preference */}
   }
 
   /// Resolve the NEXT episode's stream ahead of time (remembered link first,
@@ -678,7 +789,8 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
       if (imdb == null) return;
       final svc = await ref.read(realDebridServiceProvider.future);
       final best = await svc
-          .bestStream(imdb, season: se.$1, episode: se.$2)
+          .bestStream(imdb,
+              season: se.$1, episode: se.$2, preferLike: _preferLabel)
           .timeout(const Duration(seconds: 15));
       if (best == null || !mounted) return;
       _urlOverrides[next] = best.url;
@@ -876,28 +988,160 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
       });
     }
 
+    // The resume band exists so a FRESH play never lands in the credits and
+    // never re-seeks a title barely started. A restore has neither problem —
+    // it is going back to the exact frame the app died on — so it opts out.
+    final lo = _restored ? 0.0 : 0.02;
+    final hi = _restored ? double.infinity : 0.9;
     if (!_sought &&
         !_forceFromStart &&
         _resume != null &&
-        _resume! > 0.02 &&
-        _resume! < 0.9) {
+        _resume! > lo &&
+        _resume! < hi) {
       _sought = true;
       await _player.seek(
           Duration(milliseconds: (dur.inMilliseconds * _resume!).round()));
+    }
+    // ...and comes back paused on it, chrome up, one press from carrying on.
+    // Held until the seek has been issued (or ruled out) so the frame on
+    // screen is the one that was interrupted, not the opening titles.
+    if (_pausePending && (_sought || _forceFromStart)) {
+      _pausePending = false;
+      await _player.pause();
+      _showControls();
     }
     if ((pos.inMilliseconds - _lastSavedPosMs).abs() >= 5000) {
       _lastSavedPosMs = pos.inMilliseconds;
       _saveLocalProgress(pos.inMilliseconds, dur.inMilliseconds);
     }
 
-    // Keep Trakt's progress near-live: re-send a start scrobble every ~5 min
-    // (the protocol allows refreshing it) so even a killed app leaves Trakt
-    // within minutes of the truth instead of only learning at stop time.
+    // Periodic durable checkpoint — the difference between "Trakt knows where
+    // I am" and "Trakt finds out IF the player gets to close cleanly". A TV
+    // box that is killed out of its screensaver never runs a stop scrobble,
+    // and re-sending `start` (what used to happen here) does not help: per the
+    // Trakt protocol only `pause`/`stop` persist playback progress, and a
+    // watching status auto-expires on its own runtime anyway.
     if (_playing &&
-        DateTime.now().difference(_lastScrobbleAt) >
-            const Duration(minutes: 5)) {
-      _scrobble('start');
+        DateTime.now().difference(_lastCheckpointAt) >= _checkpointInterval) {
+      _lastCheckpointAt = DateTime.now();
+      unawaited(_syncCheckpoint());
     }
+  }
+
+  DateTime _lastCheckpointAt = DateTime.now();
+
+  /// How often a playing title checkpoints, scaled to its own runtime: about
+  /// twelve times through, so a 22-minute episode syncs every ~2 minutes and a
+  /// feature every ~4. Floored so a short does not hammer, capped so a long
+  /// film is never more than one interval out of date.
+  Duration get _checkpointInterval {
+    if (_lastDurMs <= 0) return const Duration(minutes: 2);
+    final twelfth = Duration(milliseconds: _lastDurMs ~/ 12);
+    if (twelfth < const Duration(seconds: 60)) return const Duration(seconds: 60);
+    if (twelfth > const Duration(minutes: 4)) return const Duration(minutes: 4);
+    return twelfth;
+  }
+
+  /// Write this moment down everywhere it needs to live: locally, in the
+  /// restore record, on the account's own sync, and on Trakt.
+  ///
+  /// [resumeAfter] false when the app is on its way to the background — the
+  /// un-pause half of the Trakt cycle would be claiming we are still watching.
+  Future<void> _syncCheckpoint({bool resumeAfter = true}) async {
+    if (!_ownsPlayback) return;
+    unawaited(_writeSession());
+    if (_isLive || _lastDurMs <= 0) return;
+    _saveLocalProgress(_lastPosMs, _lastDurMs);
+    unawaited(_pushSync());
+    await _scrobbleCheckpoint(resumeAfter: resumeAfter);
+  }
+
+  /// Ship queued local writes (progress included) to the account's own sync,
+  /// so the phone knows where the TV got to without waiting on Trakt.
+  Future<void> _pushSync() async {
+    try {
+      final sync = await ref.read(syncServiceProvider.future);
+      await sync.pushPull();
+    } catch (_) {/* the next checkpoint retries */}
+  }
+
+  /// A Trakt checkpoint, in the order the protocol defines: `pause` is the
+  /// call that persists playback progress (`start` does not), and `start`
+  /// straight after is the documented un-pause, so "watching now" stays
+  /// truthful between checkpoints. Ordered, not fired together — two racing
+  /// unawaited posts could arrive the wrong way round and leave the account
+  /// showing paused.
+  Future<void> _scrobbleCheckpoint({bool resumeAfter = true}) async {
+    if (_isLive) return;
+    final svc = ref.read(traktServiceProvider).valueOrNull;
+    if (svc == null) return;
+    final (title, isShow, season, episode) = _scrobbleIdentity();
+    await svc.scrobble('pause', title,
+        isShow: isShow,
+        season: season,
+        episode: episode,
+        progressPct: _progressPct);
+    if (!resumeAfter || !mounted || !_ownsPlayback || !_playing) return;
+    await svc.scrobble('start', title,
+        isShow: isShow,
+        season: season,
+        episode: episode,
+        progressPct: _progressPct);
+  }
+
+  /// Persist enough to re-open this exact screen after a kill. Cheap, and
+  /// deliberately unconditional on runtime being known — a live channel has no
+  /// position but is still worth coming back to.
+  Future<void> _writeSession() async {
+    if (!_ownsPlayback) return;
+    // Never write down a session that plays off this device. A downloaded
+    // file's path is only valid for THIS install — iOS reassigns the app
+    // container's UUID on every update — so a record written before an update
+    // would come back pointing at a path that no longer exists. The offline
+    // library is one click away and Continue Watching still has the progress,
+    // which is a much better trade than resurrecting a dead path.
+    if (_playingLocalFile) return;
+    try {
+      final repo = ref.read(repositoryProvider).valueOrNull;
+      if (repo == null) return;
+      final ctx = widget.playContext;
+      await savePlaybackSession(
+        repo,
+        PlaybackSession(
+          queue: _queue,
+          index: _index,
+          positionMs: _lastPosMs,
+          durationMs: _lastDurMs,
+          savedAt: DateTime.now().millisecondsSinceEpoch,
+          title: ctx?.title,
+          isShow: ctx?.isShow ?? false,
+          episodes: ctx?.episodes,
+          overviews: ctx?.overviews,
+          iptvUrl: ctx?.iptvUrl,
+          // Network links only, for the same reason: a sibling episode that
+          // happens to be downloaded contributes a path, not a url.
+          urls: {
+            for (final e in _urlOverrides.entries)
+              if (e.value.startsWith('http')) e.key: e.value
+          },
+        ),
+      );
+    } catch (_) {/* a restore record is a nicety, never a blocker */}
+  }
+
+  DateTime _lastBackgroundAt =
+      DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_ownsPlayback || state == AppLifecycleState.resumed) return;
+    // inactive/hidden/paused/detached all mean "about to stop being on
+    // screen". Debounced because iOS emits inactive for things as small as a
+    // Control Centre swipe, and each of these is two network calls.
+    final now = DateTime.now();
+    if (now.difference(_lastBackgroundAt) < const Duration(seconds: 10)) return;
+    _lastBackgroundAt = now;
+    unawaited(_syncCheckpoint(resumeAfter: false));
   }
 
   /// Stable per-episode key for the current item, or null if it isn't a
@@ -928,11 +1172,8 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
   double get _progressPct =>
       _lastDurMs > 0 ? (_lastPosMs / _lastDurMs * 100.0).clamp(0, 100) : 0;
 
-  DateTime _lastScrobbleAt = DateTime.now();
-
   void _scrobble(String action) {
     if (_isLive) return;
-    _lastScrobbleAt = DateTime.now();
     final (title, isShow, season, episode) = _scrobbleIdentity();
     ref.read(traktServiceProvider).valueOrNull?.scrobble(action, title,
         isShow: isShow,
@@ -978,7 +1219,6 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     // session the moment the player closes — not after the 6h cache TTL.
     final svc = ref.read(traktServiceProvider).valueOrNull;
     if (svc == null) return;
-    _lastScrobbleAt = DateTime.now();
     final (title, isShow, season, episode) = _scrobbleIdentity();
     unawaited(svc
         .scrobble('stop', title,
@@ -987,6 +1227,15 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
             episode: episode,
             progressPct: _progressPct)
         .then((_) => svc.refreshPlaybackCache()));
+    // The play that just ended may have left a Trakt write in the outbox, and
+    // only a down→up edge on [isOnlineProvider] triggers the flush that gets
+    // it out. NetworkStatus never probes on its own while it believes it is
+    // online, so an offline stretch that began with the app already running
+    // (airplane mode mid-flight, downloads playing) would go unnoticed and the
+    // queue would sit there until the next cold start. One probe here closes
+    // that loop: if we are offline it starts polling, and the poll is what
+    // eventually delivers this session to Trakt.
+    unawaited(ref.read(isOnlineProvider.notifier).refresh());
   }
 
   void _skip(int delta) {
@@ -996,9 +1245,23 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     _openAt(next);
   }
 
+  /// Reset the checkpoint clock when a new title starts, so episode one's
+  /// elapsed time doesn't make episode two checkpoint the instant it opens.
+  void _restartCheckpointClock() {
+    _lastCheckpointAt = DateTime.now();
+    unawaited(_writeSession());
+  }
+
   @override
   void dispose() {
     _checkpoint();
+    // This is the line that makes the restore record mean "interrupted".
+    // dispose runs on a deliberate exit — Back, or the queue finishing — and
+    // never when the OS kills the process, so clearing it here is exactly the
+    // distinction the next launch needs.
+    final repo = ref.read(repositoryProvider).valueOrNull;
+    if (repo != null) unawaited(clearPlaybackSession(repo));
+    WidgetsBinding.instance.removeObserver(this);
     if (_brightnessTouched) {
       // Hand the system its brightness back — the override was player-only.
       unawaited(ScreenBrightness.instance
@@ -1076,7 +1339,16 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
     final wasPlaying = _playing;
     _player.playOrPause();
     _resetHideTimer();
-    _scrobble(wasPlaying ? 'pause' : 'start');
+    if (!wasPlaying) {
+      _scrobble('start');
+      return;
+    }
+    // Pausing is the walk-away moment — the one most likely to be followed by
+    // a screensaver and a kill. So it is a full checkpoint, not just a pause
+    // scrobble: local progress, the restore record and the account sync all
+    // land here too. resumeAfter is false because we are, in fact, paused.
+    _lastCheckpointAt = DateTime.now();
+    unawaited(_syncCheckpoint(resumeAfter: false));
   }
 
   void _seekBy(int secs) {
@@ -1458,9 +1730,17 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen> {
                   ),
                 ),
                 // ---- Mobile: Netflix-style brightness rail (left) ----
+                //
+                // Inset by the display cutout, not a fixed 12. In landscape
+                // the notch/Dynamic Island eats the whole left edge — ~59pt
+                // on a 16 Pro Max — so a hard-coded gutter parked the rail
+                // *underneath* it and the control simply wasn't there. Reading
+                // viewPadding (not padding, which a Stack ancestor may already
+                // have consumed) keeps it clear of every cutout on every
+                // phone, and off the rounded corners on the ones without.
                 if (phone && _controlsVisible && !_locked && _error == null)
                   Positioned(
-                    left: 12,
+                    left: 12 + MediaQuery.viewPaddingOf(context).left,
                     top: 0,
                     bottom: 0,
                     child: Center(
@@ -2151,14 +2431,18 @@ class _FocusableTrackState extends State<_FocusableTrack> {
   }
 }
 
-/// Netflix-style vertical brightness control for phones: a slim glass rail on
-/// the overlay's left. Tap a spot to jump there, or drag anywhere on it — the
-/// drag is relative (delta-based, never snapping the level to wherever the
-/// finger landed) and the rail zooms while held so small movements read
-/// accurately. A thumb plus a live percentage pill track the value in real
-/// time, and each 5% step ticks a haptic. Pointer-only by design — it never
-/// takes D-pad focus, so TV traversal is untouched. Listens to a notifier so a
-/// drag only ever rebuilds this rail, not the player.
+/// Netflix-style vertical brightness control for phones: a slim glass capsule
+/// on the overlay's left, sized off the viewport and inset past the display
+/// cutout by its caller so it is reachable on every phone.
+///
+/// Tap a spot to jump there, or drag anywhere on it — the drag is relative
+/// (delta-based, never snapping the level to wherever the finger landed) and
+/// the capsule both grows and widens while held, so small movements read
+/// accurately. The FILL is the readout: no knob riding the level, no
+/// percentage pill chasing it, the way the phone's own brightness control
+/// works. Each 5% step ticks a haptic. Pointer-only by design — it never takes
+/// D-pad focus, so TV traversal is untouched. Listens to a notifier so a drag
+/// only ever rebuilds this rail, not the player.
 class _BrightnessRail extends StatefulWidget {
   const _BrightnessRail({
     required this.brightness,
@@ -2176,32 +2460,15 @@ class _BrightnessRail extends StatefulWidget {
 
 class _BrightnessRailState extends State<_BrightnessRail> {
   static const _iconH = 20.0;
-  static const _iconGap = 12.0;
-  static const _slop = 10.0; // forgiving tap area above/below the track
-  static const _hitW = 46.0; // finger target around the 6–11px track
-  static const _pillW = 54.0;
+  static const _iconGap = 14.0;
+  static const _slop = 12.0; // forgiving tap area above/below the capsule
+  static const _hitW = 56.0; // finger target around the 11–17px capsule
 
   bool _dragging = false;
-  bool _readout = false; // percentage pill: on while dragging, lingers after
   double _dragStart = 1.0; // level the drag began at
   double _dragDy = 0; // accumulated finger travel
   double _gain = 180; // pixels of travel for a full 0→1 sweep
   int _lastTick = -1; // last 5% step that fired a haptic
-  Timer? _readoutTimer;
-
-  @override
-  void dispose() {
-    _readoutTimer?.cancel();
-    super.dispose();
-  }
-
-  /// Keep the value visible for a beat after the finger leaves, then fade.
-  void _fadeReadout() {
-    _readoutTimer?.cancel();
-    _readoutTimer = Timer(const Duration(milliseconds: 900), () {
-      if (mounted) setState(() => _readout = false);
-    });
-  }
 
   void _set(double v) {
     final nv = v.clamp(0.0, 1.0);
@@ -2214,22 +2481,17 @@ class _BrightnessRailState extends State<_BrightnessRail> {
   }
 
   /// Tap: jump straight to the tapped level. [dy] is local to the hit box, so
-  /// the leading slop comes off before mapping onto the track.
+  /// the leading slop comes off before mapping onto the capsule.
   void _tapAt(double dy, double trackH) {
     widget.onActivity();
-    _readoutTimer?.cancel();
-    setState(() => _readout = true);
     _lastTick = -1;
     _set(1 - (dy - _slop) / trackH);
-    _fadeReadout();
   }
 
   void _dragBegin() {
     widget.onActivity();
-    _readoutTimer?.cancel();
     setState(() {
       _dragging = true;
-      _readout = true;
       _dragStart = widget.brightness.value.clamp(0.0, 1.0);
       _dragDy = 0;
       _lastTick = (_dragStart * 20).round();
@@ -2244,19 +2506,16 @@ class _BrightnessRailState extends State<_BrightnessRail> {
     _set(_dragStart - _dragDy / _gain);
   }
 
-  void _dragEnd() {
-    setState(() => _dragging = false);
-    _fadeReadout();
-  }
+  void _dragEnd() => setState(() => _dragging = false);
 
   @override
   Widget build(BuildContext context) {
     // Landscape phones are only ~400dp tall — size the rail off the viewport so
     // it never outgrows the screen it floats on.
-    final avail = MediaQuery.of(context).size.height;
-    final restH = (avail * 0.38).clamp(76.0, 148.0);
-    final dragH = (avail * 0.56).clamp(restH, 208.0);
-    _gain = dragH; // one full track of travel == 0→100%
+    final avail = MediaQuery.sizeOf(context).height;
+    final restH = (avail * 0.38).clamp(84.0, 156.0);
+    final dragH = (avail * 0.56).clamp(restH, 216.0);
+    _gain = dragH; // one full capsule of travel == 0→100%
 
     return ExcludeFocus(
       child: ValueListenableBuilder<double>(
@@ -2269,55 +2528,31 @@ class _BrightnessRailState extends State<_BrightnessRail> {
             curve: Curves.easeOutCubic,
             builder: (context, t, _) {
               final h = restH + (dragH - restH) * t; // the zoom
-              final w = 6.0 + 5.0 * t;
-              final thumb = 12.0 + 6.0 * t;
+              final w = 11.0 + 6.0 * t;
+              // The box stays the size of the *grown* rail through the whole
+              // zoom, and the column centres inside it — so growing the
+              // capsule never walks the control up or down the screen.
               final boxH = dragH + _slop * 2 + _iconH + _iconGap;
-              final colH = h + _slop * 2 + _iconH + _iconGap;
-              // Where the thumb sits inside the fixed-height box, so the pill
-              // can ride alongside it.
-              final thumbY = (boxH - colH) / 2 +
-                  _iconH +
-                  _iconGap +
-                  _slop +
-                  (1 - value) * h;
 
               return SizedBox(
+                width: _hitW,
                 height: boxH,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Column(mainAxisSize: MainAxisSize.min, children: [
-                      _icon(value, t),
-                      const SizedBox(height: _iconGap),
-                      GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTapDown: (d) => _tapAt(d.localPosition.dy, h),
-                        onVerticalDragStart: (_) => _dragBegin(),
-                        onVerticalDragUpdate: (d) => _dragUpdate(d.delta.dy),
-                        onVerticalDragEnd: (_) => _dragEnd(),
-                        onVerticalDragCancel: _dragEnd,
-                        child: SizedBox(
-                          width: _hitW,
-                          height: h + _slop * 2,
-                          child: Center(
-                            child: _track(value, h, w, thumb, t),
-                          ),
-                        ),
-                      ),
-                    ]),
-                    // Readout only — never steals a tap from the video's
-                    // tap-to-toggle-controls underneath it.
-                    IgnorePointer(
+                    _icon(value, t),
+                    const SizedBox(height: _iconGap),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapDown: (d) => _tapAt(d.localPosition.dy, h),
+                      onVerticalDragStart: (_) => _dragBegin(),
+                      onVerticalDragUpdate: (d) => _dragUpdate(d.delta.dy),
+                      onVerticalDragEnd: (_) => _dragEnd(),
+                      onVerticalDragCancel: _dragEnd,
                       child: SizedBox(
-                        width: _pillW,
-                        height: boxH,
-                        child: Stack(clipBehavior: Clip.none, children: [
-                          Positioned(
-                            left: 8,
-                            top: thumbY - 13,
-                            child: _pill(value),
-                          ),
-                        ]),
+                        width: _hitW,
+                        height: h + _slop * 2,
+                        child: Center(child: _capsule(value, h, w)),
                       ),
                     ),
                   ],
@@ -2346,86 +2581,30 @@ class _BrightnessRailState extends State<_BrightnessRail> {
         ),
       );
 
-  /// Track + fill + thumb. The thumb is wider than the rail, so it lives in an
-  /// unclipped Stack above the (clipped) track.
-  Widget _track(double value, double h, double w, double thumb, double t) {
-    return SizedBox(
-      width: thumb + 6,
-      height: h,
-      child: Stack(clipBehavior: Clip.none, alignment: Alignment.center,
-          children: [
-            Container(
-              width: w,
-              height: h,
-              clipBehavior: Clip.antiAlias,
-              decoration: BoxDecoration(
-                color: const Color(0x38FFFFFF),
-                borderRadius: BorderRadius.circular(w / 2),
-                border: Border.all(color: Aurora.hairline, width: 0.5),
-                boxShadow: const [
-                  BoxShadow(color: Colors.black45, blurRadius: 10),
-                ],
-              ),
-              child: Align(
-                alignment: Alignment.bottomCenter,
-                child: FractionallySizedBox(
-                  heightFactor: value,
-                  child: const DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.bottomCenter,
-                        end: Alignment.topCenter,
-                        colors: [Color(0xFFE8EDF7), Colors.white],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            // The indicator that was missing: a knob pinned to the level, so
-            // the drag reads as movement and not just a growing bar.
-            Positioned(
-              bottom: value * h - thumb / 2,
-              child: Container(
-                width: thumb,
-                height: thumb,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  shape: BoxShape.circle,
-                  boxShadow: [
-                    const BoxShadow(color: Colors.black54, blurRadius: 8),
-                    BoxShadow(
-                      color: Colors.white.withValues(alpha: 0.45 * t),
-                      blurRadius: 14,
-                      spreadRadius: 2,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ]),
-    );
-  }
-
-  Widget _pill(double value) => AnimatedOpacity(
-        opacity: _readout ? 1 : 0,
-        duration: const Duration(milliseconds: 160),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-          decoration: BoxDecoration(
-            color: const Color(0xE60C0E15),
-            borderRadius: BorderRadius.circular(13),
-            border: Border.all(color: Aurora.hairline),
-            boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
-          ),
-          child: Text(
-            '${(value * 100).round()}%',
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 12,
-              fontWeight: FontWeight.w800,
-              height: 1.35,
-              fontFeatures: [FontFeature.tabularFigures()],
+  /// The whole control: one glass capsule, filled from the bottom to the
+  /// current level. Nothing rides on top of it.
+  Widget _capsule(double value, double h, double w) => Container(
+        width: w,
+        height: h,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: const Color(0x3DFFFFFF),
+          borderRadius: BorderRadius.circular(w / 2),
+          border: Border.all(color: const Color(0x2EFFFFFF), width: 0.5),
+          boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 12)],
+        ),
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          // BOTH factors, deliberately. A FractionallySizedBox only tightens
+          // the axis it is given a factor for, and a childless DecoratedBox
+          // takes the smallest size its constraints allow — so with the width
+          // left loose this fill laid out zero pixels wide and the brightness
+          // level was, quite literally, invisible.
+          child: FractionallySizedBox(
+            heightFactor: value,
+            widthFactor: 1,
+            child: const DecoratedBox(
+              decoration: BoxDecoration(color: Colors.white),
             ),
           ),
         ),
@@ -3064,3 +3243,19 @@ class _ErrorView extends StatelessWidget {
     );
   }
 }
+
+/// Test hook for the phone brightness control, which is otherwise reachable
+/// only from inside a live player. Mirrors `debugEpisodeRow` in the series
+/// screen: the widget under test is the real one, not a copy.
+Widget debugBrightnessRail({
+  required ValueListenable<double> brightness,
+  required ValueChanged<double> onChanged,
+  VoidCallback? onActivity,
+}) =>
+    _BrightnessRail(
+      brightness: brightness,
+      onChanged: onChanged,
+      onActivity: onActivity ?? _noopActivity,
+    );
+
+void _noopActivity() {}

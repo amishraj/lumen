@@ -66,6 +66,14 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
   final GlobalKey _resumeCardKey = GlobalKey();
   bool _scrolledToResume = false;
 
+  /// The up-next episode's focus node, owned here rather than by the card.
+  ///
+  /// The card is virtualised — it is built and destroyed as the reveal walk
+  /// pages down to it — so the node has to outlive any single build of it.
+  /// Holding it here is also what lets [_revealResumeCard] hand the remote
+  /// straight to that episode once it is on screen.
+  final FocusNode _resumeFocus = FocusNode(debugLabel: 'aurora-resume-episode');
+
   /// ep_key → progress, refreshed on entry and whenever we return from playback.
   Map<String, ({double fraction, bool watched, int updatedAt})> _prog = {};
 
@@ -119,6 +127,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
   @override
   void dispose() {
     _scroll.dispose();
+    _resumeFocus.dispose();
     super.dispose();
   }
 
@@ -555,34 +564,20 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
     if (_editingWatched) setState(() => _editingWatched = false);
   }
 
-  /// Bring the resume episode into view.
+  /// Bring the resume episode into view and give it the remote.
   ///
-  /// Now that the list is virtualised, [_resumeCardKey] usually has no context
-  /// on the first frame — the card is a hundred episodes below the viewport
-  /// and simply has not been built, so `ensureVisible` had nothing to target.
-  /// So we walk: page down until the card exists, then hand off to
-  /// ensureVisible for the final, animated placement. Bounded by both a step
-  /// count and by the scroll position refusing to move, so it always
-  /// terminates — including on a season where the card never materialises.
-  void _revealResumeCard([int step = 0]) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      final ctx = _resumeCardKey.currentContext;
-      if (ctx != null) {
-        Scrollable.ensureVisible(ctx,
-            duration: const Duration(milliseconds: 420),
-            curve: Curves.easeOutCubic,
-            alignment: 0.25);
-        return;
-      }
-      if (step >= 40) return; // give up quietly rather than spin
-      final pos = _scroll.position;
-      final next =
-          (pos.pixels + pos.viewportDimension * 0.8).clamp(0.0, pos.maxScrollExtent);
-      if (next <= pos.pixels) return; // already at the end — nothing below
-      _scroll.jumpTo(next);
-      _revealResumeCard(step + 1);
-    });
+  /// The walk itself lives in [auroraRevealAndFocus] — it is generic, and the
+  /// reasons it has to page down before it can aim, and to follow the scroll
+  /// through with a focus request, are written up there. What is local to this
+  /// page is when it must NOT take the selection: the watched editor is the
+  /// user working through the list, not resuming.
+  void _revealResumeCard() {
+    auroraRevealAndFocus(
+      controller: _scroll,
+      target: _resumeCardKey,
+      focus: _resumeFocus,
+      alive: () => mounted && !_editingWatched,
+    );
   }
 
   /// Everything below the hero: the season rail, the season toggle, and the
@@ -641,7 +636,9 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
       _seasonChosen = true;
       if (traktJustArrived) {
         _traktApplied = true;
-        _scrolledToResume = false; // let it re-target correctly
+        // Re-targets the scroll AND the selection: the corrected episode is
+        // the one the remote should be sitting on.
+        _scrolledToResume = false;
       }
       _season = resume?.season ?? seasons.first;
     }
@@ -734,6 +731,10 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
                 key: isResume
                     ? _resumeCardKey
                     : ValueKey('ep-${ep.season}-${ep.episode}'),
+                // Owned by the state, so the reveal walk can focus this card
+                // once it has been scrolled into view — see
+                // [_revealResumeCard].
+                focusNode: isResume ? _resumeFocus : null,
                 episode: ep,
                 meta: _tmdb[(ep.season, ep.episode)],
                 title: _titleFor(ep),
@@ -977,11 +978,16 @@ class _EpisodeCard extends StatelessWidget {
     required this.watched,
     required this.isResume,
     required this.onPlay,
+    this.focusNode,
     this.compact = false,
     this.isLast = false,
     this.editing = false,
     this.downloadAction,
   });
+
+  /// Supplied for the up-next episode only: the page keeps that node so it can
+  /// hand the remote to this card once it has been scrolled into view.
+  final FocusNode? focusNode;
 
   /// Phone-class layout: no card. A card needs its own padding, its own
   /// border and a gutter between it and the page — roughly 60px of a ~320px
@@ -1025,8 +1031,15 @@ class _EpisodeCard extends StatelessWidget {
       // just nudges the text off the gutter it shares with the rest of the
       // page. Only the card gets the lift.
       scale: compact ? 1.0 : 1.015,
+      focusNode: focusNode,
       // Don't yank focus to the resume episode while editing — the user is
       // working through the list, not resuming.
+      //
+      // Autofocus alone never landed here: the season chips build first and a
+      // scope only ever grants ONE autofocus, so this request was dropped
+      // every time. It stays as the cheap path for a resume episode that is
+      // already on screen; [_AuroraSeriesScreenState._revealResumeCard] is
+      // what actually delivers focus after the page scrolls.
       autofocus: isResume && !editing,
       onActivate: onPlay,
       builder: (context, focused) => compact
@@ -1124,8 +1137,16 @@ class _EpisodeCard extends StatelessWidget {
                     height: 3,
                     child: Stack(children: [
                       Container(color: const Color(0x40FFFFFF)),
+                      // heightFactor: 1 is load-bearing. A Stack hands its
+                      // non-positioned children LOOSE constraints, a
+                      // FractionallySizedBox only tightens the axis it was
+                      // given a factor for, and a childless DecoratedBox
+                      // collapses to the smallest size it is allowed — so
+                      // this bar laid out at the right width and ZERO pixels
+                      // tall, and the resume progress never showed at all.
                       FractionallySizedBox(
                         widthFactor: frac,
+                        heightFactor: 1,
                         child: const DecoratedBox(
                             decoration:
                                 BoxDecoration(gradient: Aurora.gradient)),

@@ -282,8 +282,14 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
                             height: 4,
                             child: Stack(children: [
                               Container(color: const Color(0x33FFFFFF)),
+                              // heightFactor: 1 — without it the fill is
+                              // laid out zero pixels tall (loose Stack
+                              // constraints + a childless DecoratedBox) and
+                              // the resume bar renders empty at every
+                              // percentage.
                               FractionallySizedBox(
                                 widthFactor: fraction,
+                                heightFactor: 1,
                                 child: const DecoratedBox(
                                     decoration:
                                         BoxDecoration(gradient: Aurora.gradient)),
