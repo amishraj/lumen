@@ -159,6 +159,105 @@ void main() {
     expect(targetFocus.hasFocus, isFalse);
   });
 
+  /// How many frames the walk spent paging down before the card existed.
+  ///
+  /// This is the cost that matters: every one of those frames builds — and on
+  /// a real page, DECODES the artwork for — a whole viewport of episodes that
+  /// nobody will ever look at. Twelve of them is a visible freeze when a show
+  /// opens, and a spike of image memory on the boxes least able to absorb one.
+  Future<int> stepsToReach(
+    WidgetTester tester, {
+    required GlobalKey targetKey,
+    double? fraction,
+    required FocusNode targetFocus,
+  }) async {
+    auroraRevealAndFocus(
+      controller: tester.controller,
+      target: targetKey,
+      focus: targetFocus,
+      alive: () => true,
+      fraction: fraction,
+    );
+    var steps = 0;
+    while (targetKey.currentContext == null && steps < 60) {
+      await tester.pump();
+      steps++;
+    }
+    await tester.pumpAndSettle();
+    return steps;
+  }
+
+  testWidgets('the aim collapses a long walk into one jump', (tester) async {
+    final blindKey = GlobalKey();
+    final blindFocus = FocusNode(debugLabel: 'blind');
+    final chipA = FocusNode(debugLabel: 'chipA');
+    addTearDown(blindFocus.dispose);
+    addTearDown(chipA.dispose);
+
+    // Episode 100 of a 120-episode season: the pathological case, and the one
+    // an anime library hits constantly.
+    await pumpList(tester,
+        targetIndex: 100,
+        targetKey: blindKey,
+        targetFocus: blindFocus,
+        chipFocus: chipA);
+    final blind = await stepsToReach(tester,
+        targetKey: blindKey, targetFocus: blindFocus);
+
+    final aimedKey = GlobalKey();
+    final aimedFocus = FocusNode(debugLabel: 'aimed');
+    final chipB = FocusNode(debugLabel: 'chipB');
+    addTearDown(aimedFocus.dispose);
+    addTearDown(chipB.dispose);
+
+    await pumpList(tester,
+        targetIndex: 100,
+        targetKey: aimedKey,
+        targetFocus: aimedFocus,
+        chipFocus: chipB);
+    final aimed = await stepsToReach(tester,
+        targetKey: aimedKey, fraction: 100 / rows, targetFocus: aimedFocus);
+
+    expect(blind, greaterThan(4),
+        reason: 'without an aim this is a walk, one viewport at a time');
+    expect(aimed, lessThan(blind),
+        reason: 'the aim has to actually save frames, not just exist');
+    expect(aimed, lessThanOrEqualTo(3));
+    // ...and it still lands, focused and on screen.
+    expect(aimedFocus.hasFocus, isTrue);
+    final card = tester.getRect(find.byKey(aimedKey));
+    final screen = tester.getRect(find.byType(CustomScrollView));
+    expect(card.top, greaterThanOrEqualTo(screen.top - 0.5));
+    expect(card.bottom, lessThanOrEqualTo(screen.bottom + 0.5));
+  });
+
+  testWidgets('an aim that points nowhere useful still lands', (tester) async {
+    // A hint is a hint. Aim at the very top for a card near the bottom and the
+    // plain walk has to take over from there rather than give up.
+    final targetKey = GlobalKey();
+    final targetFocus = FocusNode(debugLabel: 'resume');
+    final chipFocus = FocusNode(debugLabel: 'chip');
+    addTearDown(targetFocus.dispose);
+    addTearDown(chipFocus.dispose);
+
+    await pumpList(tester,
+        targetIndex: 74,
+        targetKey: targetKey,
+        targetFocus: targetFocus,
+        chipFocus: chipFocus);
+
+    auroraRevealAndFocus(
+      controller: tester.controller,
+      target: targetKey,
+      focus: targetFocus,
+      alive: () => true,
+      fraction: 0.01,
+    );
+    await tester.pumpAndSettle();
+
+    expect(targetFocus.hasFocus, isTrue);
+  });
+
   testWidgets('on a touch device the selection is left alone', (tester) async {
     InputMode.keyboard.value = false; // thumbs, not a remote
 

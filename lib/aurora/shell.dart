@@ -23,8 +23,6 @@ import 'pages/aurora_my_stuff.dart';
 import 'pages/aurora_search.dart';
 import 'pages/aurora_settings.dart';
 import 'pages/aurora_sports.dart';
-import 'player/aurora_player.dart';
-import 'player/playback_session.dart';
 import 'screens/aurora_downloads.dart';
 import 'widgets/aurora_bottom_nav.dart';
 import '../data/models/models.dart';
@@ -44,7 +42,21 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
   DateTime? _lastBack;
   bool _kickedOffSync = false;
   bool _kickedOffPlaylistSync = false;
-  DateTime _lastResumeSync = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// When the app last left the foreground — the clock behind "was this a
+  /// glance away, or a genuine absence?".
+  DateTime? _leftForegroundAt;
+
+  /// How long the app has to have been away before coming back re-syncs.
+  ///
+  /// Deliberately generous. A re-sync invalidates continue-watching, watched
+  /// ids, progress, favourites and recently-watched, which re-emits every
+  /// shelf and every card on the page — so on a TV, a short absence used to
+  /// come back to a visible rebuild of the whole home page. Anything under
+  /// this and the app simply carries on exactly as it was left, which is the
+  /// whole point of the process still being alive: the screensaver, a quick
+  /// trip to the launcher, a switch to another app and straight back.
+  static const _resumeSyncAfter = Duration(minutes: 5);
 
   /// Compact (phone) only: true = the floating bottom bar is fully expanded
   /// (active tab labelled). It contracts to bare icons while you scroll down
@@ -97,13 +109,18 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      // 60s floor so quick app-switches don't spam the Worker.
-      if (DateTime.now().difference(_lastResumeSync).inSeconds >= 60) {
-        _lastResumeSync = DateTime.now();
-        unawaited(runSync(ref));
+      final away = _leftForegroundAt;
+      _leftForegroundAt = null;
+      // Back within the window = nothing to do. The pages, their scroll
+      // offsets and the focused card are all still exactly where they were,
+      // and that is a better answer than a fresh pull that rebuilds them.
+      if (away == null || DateTime.now().difference(away) < _resumeSyncAfter) {
+        return;
       }
+      unawaited(runSync(ref));
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
+      _leftForegroundAt ??= DateTime.now();
       // Push-only on the way out: whatever the outbox holds should reach the
       // server before the OS freezes us.
       unawaited(() async {
@@ -161,41 +178,6 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
       final nav = auroraNavTarget;
       if (nav != null && nav.canRequestFocus) nav.requestFocus();
     });
-  }
-
-  bool _checkedRestore = false;
-
-  /// Re-open the player on whatever the app was killed in the middle of.
-  ///
-  /// The complaint this answers: pause an episode, walk away, come back to the
-  /// TV's screensaver — and by then Android has reclaimed the app, so exiting
-  /// the screensaver lands on Home with everything reloading and the thing you
-  /// were watching nowhere in sight. The player writes a restore record at
-  /// every checkpoint and deletes it in dispose, so a record surviving to here
-  /// means exactly one thing: that session was interrupted, not finished.
-  ///
-  /// Deliberately quiet — no prompt, no toast. It reopens paused on the frame
-  /// it left off, which is indistinguishable from the app having simply stayed
-  /// where it was.
-  Future<void> _restorePlayback() async {
-    if (!mounted) return;
-    try {
-      final repo = await ref.read(repositoryProvider.future);
-      final session = await readPlaybackSession(repo);
-      if (session == null || session.item == null || !mounted) return;
-      // Something already took the user somewhere else (a deep link, a tap
-      // during the boot frames). Their navigation wins; the record stays for
-      // the next launch.
-      final route = ModalRoute.of(context);
-      if (route != null && !route.isCurrent) return;
-      await Navigator.of(context).push(MaterialPageRoute(
-        builder: (_) => AuroraPlayerScreen.restore(session),
-      ));
-      if (!mounted) return;
-      ref.invalidate(continueWatchingProvider);
-      ref.invalidate(recentlyWatchedProvider);
-      ref.invalidate(progressFractionsProvider);
-    } catch (_) {/* nothing to restore is never an error */}
   }
 
   /// Drain everything that could not leave this device while it was offline,
@@ -312,15 +294,6 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
     // playlist re-sync below does — and gating them on one meant a
     // debrid-only phone whose sentinel source hadn't loaded yet spent the
     // whole session with stale Trakt state.
-    // Come back to what was playing. Checked once, on the first shell build:
-    // a record only exists when the player never got to close itself, which on
-    // a TV means the box killed the app out of its screensaver.
-    if (!_checkedRestore) {
-      _checkedRestore = true;
-      WidgetsBinding.instance
-          .addPostFrameCallback((_) => unawaited(_restorePlayback()));
-    }
-
     if (!_kickedOffSync) {
       _kickedOffSync = true;
       Future.delayed(const Duration(seconds: 2), () async {
@@ -688,14 +661,14 @@ class _TopBarState extends ConsumerState<_TopBar> {
                 for (final t in _mainTabs)
                   if (ref.watch(hasIptvProvider) ||
                       (t.tab != AuroraTab.live && t.tab != AuroraTab.sports))
-                  _TabItem(
-                    spec: t,
-                    selected: widget.selected == t.tab.index,
-                    focusNode: _nodes[t.tab],
-                    onFocus: (f) => _focusTab(t.tab, f),
-                    onPick: () => _pickTab(t.tab),
-                    compact: !wide,
-                  ),
+                    _TabItem(
+                      spec: t,
+                      selected: widget.selected == t.tab.index,
+                      focusNode: _nodes[t.tab],
+                      onFocus: (f) => _focusTab(t.tab, f),
+                      onPick: () => _pickTab(t.tab),
+                      compact: !wide,
+                    ),
               ]),
             ),
           ),
@@ -762,8 +735,8 @@ class _TabItem extends StatelessWidget {
       builder: (context, focused) => AnimatedContainer(
         duration: Aurora.fast,
         margin: const EdgeInsets.symmetric(horizontal: 3),
-        padding: EdgeInsets.symmetric(
-            horizontal: iconOnly ? 10 : 15, vertical: 7.5),
+        padding:
+            EdgeInsets.symmetric(horizontal: iconOnly ? 10 : 15, vertical: 7.5),
         decoration: BoxDecoration(
           color: focused
               ? Colors.white
@@ -783,9 +756,8 @@ class _TabItem extends StatelessWidget {
               spec.label,
               style: TextStyle(
                 fontSize: 14,
-                fontWeight: selected || focused
-                    ? FontWeight.w800
-                    : FontWeight.w600,
+                fontWeight:
+                    selected || focused ? FontWeight.w800 : FontWeight.w600,
                 color: focused
                     ? Aurora.bg
                     : (selected ? Aurora.text : Aurora.textDim),
@@ -882,8 +854,8 @@ class _LazyStackState extends State<_LazyStack>
   /// Never the page on screen, and never the one still fading out.
   void _trim() {
     while (_mru.length > _keepAlive) {
-      final victim = _mru.firstWhere((i) => i != _to && i != _from,
-          orElse: () => -1);
+      final victim =
+          _mru.firstWhere((i) => i != _to && i != _from, orElse: () => -1);
       if (victim < 0) break;
       _mru.remove(victim);
       _built.remove(victim);
@@ -944,13 +916,25 @@ class _LazyStackState extends State<_LazyStack>
         ignoring: i != _to,
         child: ExcludeFocus(
           excluding: i != _to,
-          child: Opacity(opacity: opacity.clamp(0.0, 1.0), child: child),
+          child: Opacity(
+            opacity: opacity.clamp(0.0, 1.0),
+            // The RepaintBoundary is what makes this crossfade affordable.
+            // A partial Opacity over a subtree that has no layer of its own
+            // is a saveLayer — an offscreen buffer the size of the page,
+            // allocated and re-rastered EVERY frame, for BOTH pages, for the
+            // whole 260ms. That is the stutter on switching tabs, and it is
+            // worst on the hardware with the least fill rate. With a boundary
+            // the page rasters once and the fade becomes a compositor-side
+            // opacity on a cached layer. It earns its keep the rest of the
+            // time too: a page repainting no longer drags the pages parked
+            // behind it into the same repaint.
+            child: RepaintBoundary(child: child),
+          ),
         ),
       ),
     );
   }
 }
-
 
 /// "You're offline — here's what still plays." A status line and a shortcut,
 /// nothing more: it must never look like an error the user has to fix.

@@ -38,8 +38,7 @@ class AuroraSeriesScreen extends ConsumerStatefulWidget {
   final StreamItem series; // url holds the series_id (may be empty for TMDB)
 
   @override
-  ConsumerState<AuroraSeriesScreen> createState() =>
-      _AuroraSeriesScreenState();
+  ConsumerState<AuroraSeriesScreen> createState() => _AuroraSeriesScreenState();
 }
 
 class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
@@ -110,7 +109,9 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
         .valueOrNull;
     final release = b?.tmdb?.releaseDate;
     return b?.omdb?.year ??
-        (release != null && release.length >= 4 ? release.substring(0, 4) : null);
+        (release != null && release.length >= 4
+            ? release.substring(0, 4)
+            : null);
   }
 
   @override
@@ -420,8 +421,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
     final banner = tmdbShow?.backdrop ?? widget.series.logo;
     final overview = info?.plot ?? tmdbShow?.overview;
     final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    final isFav =
-        widget.series.id != null && favs.contains(widget.series.id);
+    final isFav = widget.series.id != null && favs.contains(widget.series.id);
 
     final seasonMeta = ref
         .watch(tmdbSeasonProvider((title: _showTitle, season: _season)))
@@ -446,114 +446,117 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
         if (!didPop) _exitEditMode();
       },
       child: Scaffold(
-      backgroundColor: Aurora.bg,
-      body: CustomScrollView(
-        controller: _scroll,
-        slivers: [
-          SliverToBoxAdapter(
-            child: SizedBox(
-              height: heroH,
-              child: Stack(fit: StackFit.expand, children: [
-                _FadedImage(url: banner, width: size.width, height: heroH,
-                    title: _showTitle),
-                const DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
-                      colors: [Color(0xC706070B), Color(0x0006070B)],
-                      stops: [0.0, 0.6],
+        backgroundColor: Aurora.bg,
+        body: CustomScrollView(
+          controller: _scroll,
+          slivers: [
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: heroH,
+                child: Stack(fit: StackFit.expand, children: [
+                  _FadedImage(
+                      url: banner,
+                      width: size.width,
+                      height: heroH,
+                      title: _showTitle),
+                  const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [Color(0xC706070B), Color(0x0006070B)],
+                        stops: [0.0, 0.6],
+                      ),
                     ),
                   ),
-                ),
-                Positioned(
-                  top: 18,
-                  left: margin - 8,
-                  child: SafeArea(
-                    child: AuroraIconButton(
-                      icon: Icons.arrow_back_rounded,
-                      tooltip: 'Back',
-                      onPressed: () => Navigator.of(context).maybePop(),
+                  Positioned(
+                    top: 18,
+                    left: margin - 8,
+                    child: SafeArea(
+                      child: AuroraIconButton(
+                        icon: Icons.arrow_back_rounded,
+                        tooltip: 'Back',
+                        onPressed: () => Navigator.of(context).maybePop(),
+                      ),
                     ),
                   ),
-                ),
-                Positioned(
-                  left: margin,
-                  right: margin,
-                  bottom: 24,
-                  child: Builder(
-                    builder: (context) {
-                      final eps = _episodes ?? const <Episode>[];
-                      final resume = eps.isEmpty ? null : _resumeEpisode(eps);
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Eyebrow('Series'),
-                          const SizedBox(height: 8),
-                          Text(_showTitle,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: Aurora.display.copyWith(fontSize: 36)),
-                          const SizedBox(height: 12),
-                          Row(children: [
-                            RatingsStrip(
-                                info: info,
-                                fallbackRating: widget.series.rating),
-                            const SizedBox(width: 14),
-                            if (resume != null)
-                              AuroraPillButton(
-                                label:
-                                    'Resume S${resume.season} · E${resume.episode}',
-                                icon: Icons.play_arrow_rounded,
-                                primary: true,
-                                compact: true,
-                                onPressed: () => _play(eps, resume),
-                              ),
-                            const SizedBox(width: 10),
-                            AuroraPillButton(
-                              label: isFav ? 'In My List' : 'My List',
-                              icon: isFav
-                                  ? Icons.check_rounded
-                                  : Icons.add_rounded,
-                              compact: true,
-                              onPressed: () =>
-                                  setFavorite(ref, widget.series, !isFav),
-                            ),
-                          ]),
-                          if (overview != null) ...[
+                  Positioned(
+                    left: margin,
+                    right: margin,
+                    bottom: 24,
+                    child: Builder(
+                      builder: (context) {
+                        final eps = _episodes ?? const <Episode>[];
+                        final resume = eps.isEmpty ? null : _resumeEpisode(eps);
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Eyebrow('Series'),
+                            const SizedBox(height: 8),
+                            Text(_showTitle,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: Aurora.display.copyWith(fontSize: 36)),
                             const SizedBox(height: 12),
-                            ConstrainedBox(
-                              constraints:
-                                  const BoxConstraints(maxWidth: 640),
-                              child: Text(overview,
-                                  maxLines: 3,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Aurora.body),
-                            ),
+                            Row(children: [
+                              RatingsStrip(
+                                  info: info,
+                                  fallbackRating: widget.series.rating),
+                              const SizedBox(width: 14),
+                              if (resume != null)
+                                AuroraPillButton(
+                                  label:
+                                      'Resume S${resume.season} · E${resume.episode}',
+                                  icon: Icons.play_arrow_rounded,
+                                  primary: true,
+                                  compact: true,
+                                  onPressed: () => _play(eps, resume),
+                                ),
+                              const SizedBox(width: 10),
+                              AuroraPillButton(
+                                label: isFav ? 'In My List' : 'My List',
+                                icon: isFav
+                                    ? Icons.check_rounded
+                                    : Icons.add_rounded,
+                                compact: true,
+                                onPressed: () =>
+                                    setFavorite(ref, widget.series, !isFav),
+                              ),
+                            ]),
+                            if (overview != null) ...[
+                              const SizedBox(height: 12),
+                              ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(maxWidth: 640),
+                                child: Text(overview,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Aurora.body),
+                              ),
+                            ],
                           ],
-                        ],
-                      );
-                    },
+                        );
+                      },
+                    ),
                   ),
-                ),
-              ]),
+                ]),
+              ),
             ),
-          ),
-          // The episode reel, virtualised.
-          //
-          // This whole section used to be ONE SliverToBoxAdapter holding a
-          // Column of every episode in the season. A sliver adapter has no
-          // viewport awareness, so a 26-episode season inflated 26 cards and
-          // kicked off 26 still-image downloads-and-decodes the instant the
-          // list resolved — off-screen ones included. Long-running shows and
-          // anime seasons (100+ episodes in one "season") made that a decode
-          // storm big enough to take the process down on a TV box. A
-          // SliverList builds only what the viewport (plus cache extent)
-          // actually needs.
-          ..._episodeSlivers(margin, traktJustArrived),
-        ],
-      ),
+            // The episode reel, virtualised.
+            //
+            // This whole section used to be ONE SliverToBoxAdapter holding a
+            // Column of every episode in the season. A sliver adapter has no
+            // viewport awareness, so a 26-episode season inflated 26 cards and
+            // kicked off 26 still-image downloads-and-decodes the instant the
+            // list resolved — off-screen ones included. Long-running shows and
+            // anime seasons (100+ episodes in one "season") made that a decode
+            // storm big enough to take the process down on a TV box. A
+            // SliverList builds only what the viewport (plus cache extent)
+            // actually needs.
+            ..._episodeSlivers(margin, traktJustArrived),
+          ],
+        ),
       ),
     );
   }
@@ -571,12 +574,13 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
   /// through with a focus request, are written up there. What is local to this
   /// page is when it must NOT take the selection: the watched editor is the
   /// user working through the list, not resuming.
-  void _revealResumeCard() {
+  void _revealResumeCard({double? fraction}) {
     auroraRevealAndFocus(
       controller: _scroll,
       target: _resumeCardKey,
       focus: _resumeFocus,
       alive: () => mounted && !_editingWatched,
+      fraction: fraction,
     );
   }
 
@@ -645,11 +649,17 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
     if (!seasons.contains(_season)) _season = seasons.first;
     final inSeason = eps.where((e) => e.season == _season).toList();
 
-    // Scroll to the resume card once, if it's in this season.
+    // Scroll to the resume card once, if it's in this season. The episode's
+    // own place in the season is handed to the walk as its aim — a 24-episode
+    // season lands in one jump instead of several, and a 100-episode one
+    // instead of a dozen.
     final resumeHere = resume != null && resume.season == _season;
     if (!_scrolledToResume && resumeHere) {
       _scrolledToResume = true;
-      _revealResumeCard();
+      final at = inSeason.indexWhere((e) => e.episode == resume.episode);
+      _revealResumeCard(
+        fraction: (at > 0 && inSeason.length > 1) ? at / inSeason.length : null,
+      );
     }
 
     // A season is "watched" when every one of its episodes is — locally or on
@@ -710,8 +720,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
                       label: 'Edit watched',
                       icon: Icons.checklist_rounded,
                       compact: true,
-                      onPressed: () =>
-                          setState(() => _editingWatched = true),
+                      onPressed: () => setState(() => _editingWatched = true),
                     ),
               const SizedBox(height: 16),
             ],
@@ -870,9 +879,8 @@ class _WatchedEditBar extends StatelessWidget {
           const Text('Pick episodes to tick or untick.',
               style: TextStyle(fontSize: 12.5, color: Aurora.textDim)),
           AuroraPillButton(
-            label: seasonWatched
-                ? 'Clear season $season'
-                : 'Mark season $season',
+            label:
+                seasonWatched ? 'Clear season $season' : 'Mark season $season',
             icon: seasonWatched
                 ? Icons.remove_done_rounded
                 : Icons.done_all_rounded,
@@ -942,8 +950,7 @@ class _SeasonRail extends StatelessWidget {
                 child: Row(mainAxisSize: MainAxisSize.min, children: [
                   if (done) ...[
                     Icon(Icons.check_rounded,
-                        size: 14,
-                        color: focused ? Aurora.bg : Aurora.good),
+                        size: 14, color: focused ? Aurora.bg : Aurora.good),
                     const SizedBox(width: 4),
                   ],
                   Text('Season $s',
@@ -1422,8 +1429,8 @@ class _EpisodeDownloadButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final key = episodeKey(
-        cleanTitle(showName).title, episode.season, episode.episode);
+    final key =
+        episodeKey(cleanTitle(showName).title, episode.season, episode.episode);
     final t = ref.watch(downloadForKeyProvider(key));
     final status = t?.status;
     final icon = switch (status) {
@@ -1445,9 +1452,8 @@ class _EpisodeDownloadButton extends ConsumerWidget {
           : IconButton(
               padding: EdgeInsets.zero,
               iconSize: 20,
-              color: status == DownloadStatus.done
-                  ? Aurora.good
-                  : Aurora.textDim,
+              color:
+                  status == DownloadStatus.done ? Aurora.good : Aurora.textDim,
               tooltip: switch (status) {
                 null => 'Download episode',
                 DownloadStatus.done => 'Downloaded',
@@ -1465,8 +1471,7 @@ class _EpisodeDownloadButton extends ConsumerWidget {
                       episodeTitle: episodeTitle,
                       season: episode.season,
                       episode: episode.episode,
-                      iptvUrl:
-                          episode.url.isNotEmpty ? episode.url : null,
+                      iptvUrl: episode.url.isNotEmpty ? episode.url : null,
                       meta: meta,
                     );
                     messenger.showSnackBar(SnackBar(

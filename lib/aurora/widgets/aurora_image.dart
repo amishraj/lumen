@@ -46,21 +46,29 @@ class AuroraImage extends StatelessWidget {
     // landscape hero (which passes a real width) was fine. Fall back to the
     // screen width for the decode cap in that case.
     final decodeW = width.isFinite ? width : media.size.width;
+    final image = CachedNetworkImage(
+      imageUrl: url!,
+      cacheManager: LumenImageCache.instance,
+      width: width,
+      height: height,
+      fit: fit,
+      alignment: alignment,
+      // Width-only cap: keeps aspect, BoxFit crops instead of stretching.
+      memCacheWidth: (decodeW * dpr).round(),
+      fadeInDuration: const Duration(milliseconds: 220),
+      placeholder: (_, __) => loading,
+      errorWidget: (_, __, ___) => fallback,
+    );
+    // A zero radius is not a cheap clip, it is a pointless one: the clip layer
+    // is pushed and the rasteriser honours it regardless of the rounding being
+    // nothing. Square art asks for this constantly — every wide card draws its
+    // backdrop at radius 0 inside the card's own ClipRRect, and so does the
+    // full-screen home hero, where the wasted clip covers the entire display
+    // and sits directly in the crossfade's path.
+    if (radius <= 0) return image;
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
-      child: CachedNetworkImage(
-        imageUrl: url!,
-        cacheManager: LumenImageCache.instance,
-        width: width,
-        height: height,
-        fit: fit,
-        alignment: alignment,
-        // Width-only cap: keeps aspect, BoxFit crops instead of stretching.
-        memCacheWidth: (decodeW * dpr).round(),
-        fadeInDuration: const Duration(milliseconds: 220),
-        placeholder: (_, __) => loading,
-        errorWidget: (_, __, ___) => fallback,
-      ),
+      child: image,
     );
   }
 }
@@ -147,24 +155,23 @@ class AuroraOfflineImage extends StatelessWidget {
     if (p != null && p.isNotEmpty && _has(p)) {
       final media = MediaQuery.of(context);
       final decodeW = width.isFinite ? width : media.size.width;
+      final file = Image.file(
+        File(p),
+        width: width,
+        height: height,
+        fit: BoxFit.cover,
+        cacheWidth: (decodeW * media.devicePixelRatio).round(),
+        gaplessPlayback: true,
+        errorBuilder: (_, __, ___) {
+          _exists[p] = false;
+          return _Fallback(
+              width: width, height: height, radius: radius, text: fallbackText);
+        },
+      );
+      if (radius <= 0) return file;
       return ClipRRect(
         borderRadius: BorderRadius.circular(radius),
-        child: Image.file(
-          File(p),
-          width: width,
-          height: height,
-          fit: BoxFit.cover,
-          cacheWidth: (decodeW * media.devicePixelRatio).round(),
-          gaplessPlayback: true,
-          errorBuilder: (_, __, ___) {
-            _exists[p] = false;
-            return _Fallback(
-                width: width,
-                height: height,
-                radius: radius,
-                text: fallbackText);
-          },
-        ),
+        child: file,
       );
     }
     return AuroraImage(

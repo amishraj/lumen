@@ -12,6 +12,7 @@ import '../../state/connectivity.dart';
 import '../../state/detail_bundle.dart';
 import '../../state/downloads.dart';
 import '../../state/providers.dart';
+import '../../shared/device_class.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
 import '../aurora_navigation.dart';
@@ -44,6 +45,14 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
     super.dispose();
   }
 
+  /// Is the hero still in the viewport? Anything past roughly its own height
+  /// means the user is down in the shelves and the deck should sit still.
+  bool _heroOnScreen() {
+    if (!mounted) return false;
+    if (!_scroll.hasClients) return true;
+    return _scroll.offset < MediaQuery.of(context).size.height * 0.6;
+  }
+
   /// Snap fully to the top (full billboard, nav clear of the buttons). Used
   /// whenever focus lands back on the hero — so pressing Up repeatedly always
   /// ends at offset 0 instead of leaving a button tucked under the nav bar.
@@ -55,11 +64,20 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
     }
   }
 
-  /// The home rows as closures: the builder delegate only invokes the ones
-  /// on/near screen. Rows whose data is IPTV/SQL/network-derived defer their
-  /// provider watch into the row widget itself (_DeferredRow), so scrolling
-  /// is what subscribes them.
-  List<Widget Function()> _rows(
+  /// The home rows as (key, closure) pairs: the builder delegate only invokes
+  /// the ones on/near screen. Rows whose data is IPTV/SQL/network-derived
+  /// defer their provider watch into the row widget itself (_DeferredRow), so
+  /// scrolling is what subscribes them.
+  ///
+  /// The keys are load-bearing, not bookkeeping. Rows come and go as their
+  /// data lands — "Because you watched" appears mid-list, three genre rows
+  /// arrive at once, the watchlist shows up at the end — and a SliverList
+  /// matches children by POSITION. So every arrival shifted everything below
+  /// it into a neighbour's slot: a shelf kept its element (and its rail's
+  /// scroll offset) while its title and its whole set of artwork changed
+  /// underneath it. That is the flicker on home. A stable key per row means
+  /// the list moves the row instead of repurposing the one that was there.
+  List<(String, Widget Function())> _rows(
     BuildContext context,
     Widget Function(String, List<StreamItem>?) posterShelf,
     Widget Function(String, List<StreamItem>?) wideShelf,
@@ -81,126 +99,95 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
       // Capped to the most recent slice: a Trakt account wired up to a
       // streaming service can carry 100+ in-progress titles. The header's ›
       // opens the full list.
-      () => AuroraShelf<StreamItem>(
-            title: 'Continue Watching',
-            items: cwOwn?.take(kContinueWatchingRailLimit).toList(),
-            totalCount: cwOwn?.length,
-            onMore: (cwOwn != null && cwOwn.isNotEmpty)
-                ? () => openContinueWatching(context)
-                : null,
-            rowHeight: wideRow,
-            skeletonWidth: wideW,
-            itemBuilder: (context, it, i) => AuroraWideCard(
-              item: it,
-              width: wideW,
-              onTap: () => openAuroraItem(context, ref, it),
-              onLongPress: () => dismissFromContinueWatching(ref, it),
-            ),
-          ),
-      // Only present when Trakt attributes resume points to an outside
-      // service — otherwise this shelf removes itself.
-      () => AuroraShelf<StreamItem>(
-            title: cwSplit?.externalLabel == null
-                ? 'Continue elsewhere'
-                : 'Continue on ${cwSplit!.externalLabel}',
-            items: cwExternal?.take(kContinueWatchingRailLimit).toList(),
-            totalCount: cwExternal?.length,
-            hideWhileLoading: true,
-            onMore: (cwExternal != null && cwExternal.isNotEmpty)
-                ? () => openContinueWatching(context)
-                : null,
-            rowHeight: wideRow,
-            skeletonWidth: wideW,
-            itemBuilder: (context, it, i) => AuroraWideCard(
-              item: it,
-              width: wideW,
-              onTap: () => openAuroraItem(context, ref, it),
-              onLongPress: () => dismissFromContinueWatching(ref, it),
-            ),
-          ),
-      () => posterShelf('My List', ref.watch(auroraMyListProvider).valueOrNull),
-      // IPTV-derived: hidden (not skeletoned) until ready, subscribed only
-      // when scrolled to — IPTV must never gate the debrid-first home. On a
-      // debrid-only setup these rows are not built AT ALL: absent from the
-      // sliver list, providers never subscribed, zero cost.
-      if (hasIptv)
-      () => _DeferredRow(
-            (context, dref) => AuroraShelf<StreamItem>(
-              title: 'Live Now',
-              items: dref.watch(auroraLiveNowProvider).valueOrNull,
-              rowHeight: liveRow,
-              skeletonWidth: liveW,
-              hideWhileLoading: true,
-              itemBuilder: (context, it, i) => AuroraLiveCard(
-                item: it,
-                width: liveW,
-                onTap: () => openAuroraItem(context, dref, it,
-                    liveQueue:
-                        dref.read(auroraLiveNowProvider).valueOrNull),
-              ),
-            ),
-          ),
-      () => const _CategoriesRail(),
-      () => wideShelf(
-          'Trending This Week', ref.watch(tmdbTrendingProvider).valueOrNull),
-      () =>
-          wideShelf('Popular Now', ref.watch(tmdbPopularProvider).valueOrNull),
-      () => _DeferredRow(
-            (context, dref) => AuroraShelf<StreamItem>(
-              title: 'Recently Watched',
-              items: dref.watch(recentlyWatchedProvider).valueOrNull,
+      (
+        'continue-watching',
+        () => AuroraShelf<StreamItem>(
+              title: 'Continue Watching',
+              items: cwOwn?.take(kContinueWatchingRailLimit).toList(),
+              totalCount: cwOwn?.length,
+              onMore: (cwOwn != null && cwOwn.isNotEmpty)
+                  ? () => openContinueWatching(context)
+                  : null,
               rowHeight: wideRow,
               skeletonWidth: wideW,
               itemBuilder: (context, it, i) => AuroraWideCard(
                 item: it,
                 width: wideW,
-                onTap: () => openAuroraItem(context, dref, it),
+                onTap: () => openAuroraItem(context, ref, it),
+                onLongPress: () => dismissFromContinueWatching(ref, it),
               ),
-            ),
-          ),
-      // IPTV library samples: hidden while loading, like Live Now — and gone
-      // entirely on a debrid-only setup.
-      if (hasIptv)
-      () => _DeferredRow(
-            (context, dref) => AuroraShelf<StreamItem>(
-              title: 'Movies for You',
-              items:
-                  dref.watch(kindSampleProvider(StreamKind.movie)).valueOrNull,
-              rowHeight: posterRow,
-              skeletonWidth: posterW,
+            )
+      ),
+      // Only present when Trakt attributes resume points to an outside
+      // service — otherwise this shelf removes itself.
+      (
+        'continue-elsewhere',
+        () => AuroraShelf<StreamItem>(
+              title: cwSplit?.externalLabel == null
+                  ? 'Continue elsewhere'
+                  : 'Continue on ${cwSplit!.externalLabel}',
+              items: cwExternal?.take(kContinueWatchingRailLimit).toList(),
+              totalCount: cwExternal?.length,
               hideWhileLoading: true,
-              itemBuilder: (context, it, i) => AuroraPosterCard(
+              onMore: (cwExternal != null && cwExternal.isNotEmpty)
+                  ? () => openContinueWatching(context)
+                  : null,
+              rowHeight: wideRow,
+              skeletonWidth: wideW,
+              itemBuilder: (context, it, i) => AuroraWideCard(
                 item: it,
-                width: posterW,
-                onTap: () => openAuroraItem(context, dref, it),
+                width: wideW,
+                onTap: () => openAuroraItem(context, ref, it),
+                onLongPress: () => dismissFromContinueWatching(ref, it),
               ),
-            ),
-          ),
+            )
+      ),
+      (
+        'my-list',
+        () =>
+            posterShelf('My List', ref.watch(auroraMyListProvider).valueOrNull)
+      ),
+      // IPTV-derived: hidden (not skeletoned) until ready, subscribed only
+      // when scrolled to — IPTV must never gate the debrid-first home. On a
+      // debrid-only setup these rows are not built AT ALL: absent from the
+      // sliver list, providers never subscribed, zero cost.
       if (hasIptv)
-      () => _DeferredRow(
-            (context, dref) => AuroraShelf<StreamItem>(
-              title: 'TV Shows',
-              items:
-                  dref.watch(kindSampleProvider(StreamKind.series)).valueOrNull,
-              rowHeight: posterRow,
-              skeletonWidth: posterW,
-              hideWhileLoading: true,
-              itemBuilder: (context, it, i) => AuroraPosterCard(
-                item: it,
-                width: posterW,
-                onTap: () => openAuroraItem(context, dref, it),
-              ),
-            ),
-          ),
-      if (because != null && because.seed != null)
-        () => posterShelf(
-            'Because you watched ${cleanTitle(because.seed!).title}',
-            because.items),
-      for (final g in genres)
+        (
+          'live-now',
+          () => _DeferredRow(
+                (context, dref) => AuroraShelf<StreamItem>(
+                  title: 'Live Now',
+                  items: dref.watch(auroraLiveNowProvider).valueOrNull,
+                  rowHeight: liveRow,
+                  skeletonWidth: liveW,
+                  hideWhileLoading: true,
+                  itemBuilder: (context, it, i) => AuroraLiveCard(
+                    item: it,
+                    width: liveW,
+                    onTap: () => openAuroraItem(context, dref, it,
+                        liveQueue:
+                            dref.read(auroraLiveNowProvider).valueOrNull),
+                  ),
+                ),
+              )
+        ),
+      ('categories', () => const _CategoriesRail()),
+      (
+        'trending',
+        () => wideShelf(
+            'Trending This Week', ref.watch(tmdbTrendingProvider).valueOrNull)
+      ),
+      (
+        'popular',
+        () =>
+            wideShelf('Popular Now', ref.watch(tmdbPopularProvider).valueOrNull)
+      ),
+      (
+        'recently-watched',
         () => _DeferredRow(
               (context, dref) => AuroraShelf<StreamItem>(
-                title: g.name,
-                items: dref.watch(tmdbGenreRowProvider(g.id)).valueOrNull,
+                title: 'Recently Watched',
+                items: dref.watch(recentlyWatchedProvider).valueOrNull,
                 rowHeight: wideRow,
                 skeletonWidth: wideW,
                 itemBuilder: (context, it, i) => AuroraWideCard(
@@ -209,10 +196,80 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
                   onTap: () => openAuroraItem(context, dref, it),
                 ),
               ),
-            ),
+            )
+      ),
+      // IPTV library samples: hidden while loading, like Live Now — and gone
+      // entirely on a debrid-only setup.
+      if (hasIptv)
+        (
+          'movies-for-you',
+          () => _DeferredRow(
+                (context, dref) => AuroraShelf<StreamItem>(
+                  title: 'Movies for You',
+                  items: dref
+                      .watch(kindSampleProvider(StreamKind.movie))
+                      .valueOrNull,
+                  rowHeight: posterRow,
+                  skeletonWidth: posterW,
+                  hideWhileLoading: true,
+                  itemBuilder: (context, it, i) => AuroraPosterCard(
+                    item: it,
+                    width: posterW,
+                    onTap: () => openAuroraItem(context, dref, it),
+                  ),
+                ),
+              )
+        ),
+      if (hasIptv)
+        (
+          'tv-shows',
+          () => _DeferredRow(
+                (context, dref) => AuroraShelf<StreamItem>(
+                  title: 'TV Shows',
+                  items: dref
+                      .watch(kindSampleProvider(StreamKind.series))
+                      .valueOrNull,
+                  rowHeight: posterRow,
+                  skeletonWidth: posterW,
+                  hideWhileLoading: true,
+                  itemBuilder: (context, it, i) => AuroraPosterCard(
+                    item: it,
+                    width: posterW,
+                    onTap: () => openAuroraItem(context, dref, it),
+                  ),
+                ),
+              )
+        ),
+      if (because != null && because.seed != null)
+        (
+          // Keyed on the seed, not just "because": when the seed changes the
+          // row genuinely IS a different row, and reusing the old element
+          // would cross-fade one recommendation set into another.
+          'because-${because.seed}',
+          () => posterShelf(
+              'Because you watched ${cleanTitle(because.seed!).title}',
+              because.items)
+        ),
+      for (final g in genres)
+        (
+          'genre-${g.id}',
+          () => _DeferredRow(
+                (context, dref) => AuroraShelf<StreamItem>(
+                  title: g.name,
+                  items: dref.watch(tmdbGenreRowProvider(g.id)).valueOrNull,
+                  rowHeight: wideRow,
+                  skeletonWidth: wideW,
+                  itemBuilder: (context, it, i) => AuroraWideCard(
+                    item: it,
+                    width: wideW,
+                    onTap: () => openAuroraItem(context, dref, it),
+                  ),
+                ),
+              )
+        ),
       if (watchlist != null && watchlist.isNotEmpty)
-        () => _TraktShelf(items: watchlist, width: posterW),
-      () => SizedBox(height: Aurora.bottomPad(context)),
+        ('watchlist', () => _TraktShelf(items: watchlist, width: posterW)),
+      ('tail-pad', () => SizedBox(height: Aurora.bottomPad(context))),
     ];
   }
 
@@ -297,9 +354,23 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
           ),
         );
 
-    final rows = _rows(context, posterShelf, wideShelf, posterW, wideW, liveW,
-        posterRow, wideRow, liveRow, cwSplit, cwOwn, cwExternal, because,
-        genres, watchlist, ref.watch(hasIptvProvider));
+    final rows = _rows(
+        context,
+        posterShelf,
+        wideShelf,
+        posterW,
+        wideW,
+        liveW,
+        posterRow,
+        wideRow,
+        liveRow,
+        cwSplit,
+        cwOwn,
+        cwExternal,
+        because,
+        genres,
+        watchlist,
+        ref.watch(hasIptvProvider));
 
     return AuroraRowScope(
       // Row-aware Up/Down: a page of horizontal rails stacked vertically, so
@@ -307,38 +378,63 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
       // bounds the search to this page (a plain FocusTraversalGroup here would
       // leak into the top nav bar's shared scope — see its doc comment).
       child: CustomScrollView(
-      controller: _scroll,
-      // Build a couple of rows past the fold so Down always has a focusable
-      // row to land on (and the vertical glide has somewhere to ease toward).
-      // ignore: deprecated_member_use
-      cacheExtent: 1200,
-      slivers: [
-        SliverToBoxAdapter(
-          child: featured == null
-              ? const _BillboardSkeleton()
-              : nothingLoaded
-                  ? _EmptyHome(
-                      onSetup: () => auroraSwitchTab(ref, AuroraTab.settings))
-                  : featured.isEmpty
-                      ? const SizedBox(height: 96)
-                      : _Billboard(items: featured, onFocusTop: _toTop),
-        ),
-        SliverList(
-          // Builder delegate + per-row deferred provider watches: rows below
-          // the fold neither inflate NOR subscribe until scrolled within
-          // cacheExtent. The old fixed list subscribed ~19 providers (SQL +
-          // network) on frame 1 — cold start was network-bound before the
-          // first scroll was even possible.
-          //
-          // `rows` is built ONCE per build, not per delegate call: it was
-          // being reconstructed for every child AND every childCount read, and
-          // a sliver asks for childCount many times per layout.
-          delegate: SliverChildBuilderDelegate(
-            (context, i) => rows[i](),
-            childCount: rows.length,
+        controller: _scroll,
+        // Build a couple of rows past the fold so Down always has a focusable
+        // row to land on (and the vertical glide has somewhere to ease toward).
+        // ignore: deprecated_member_use
+        cacheExtent: 1200,
+        slivers: [
+          SliverToBoxAdapter(
+            // The hero animates (crossfade, and Ken Burns off-TV) and rebuilds
+            // on its own schedule; the shelves below must not be dragged into
+            // either. SliverToBoxAdapter adds no boundary of its own, unlike
+            // SliverList's children.
+            child: RepaintBoundary(
+              child: featured == null
+                  ? const _BillboardSkeleton()
+                  : nothingLoaded
+                      ? _EmptyHome(
+                          onSetup: () =>
+                              auroraSwitchTab(ref, AuroraTab.settings))
+                      : featured.isEmpty
+                          ? const SizedBox(height: 96)
+                          : _Billboard(
+                              items: featured,
+                              onFocusTop: _toTop,
+                              onScreen: _heroOnScreen,
+                            ),
+            ),
           ),
-        ),
-      ],
+          SliverList(
+            // Builder delegate + per-row deferred provider watches: rows below
+            // the fold neither inflate NOR subscribe until scrolled within
+            // cacheExtent. The old fixed list subscribed ~19 providers (SQL +
+            // network) on frame 1 — cold start was network-bound before the
+            // first scroll was even possible.
+            //
+            // `rows` is built ONCE per build, not per delegate call: it was
+            // being reconstructed for every child AND every childCount read, and
+            // a sliver asks for childCount many times per layout.
+            delegate: SliverChildBuilderDelegate(
+              (context, i) => KeyedSubtree(
+                key: ValueKey(rows[i].$1),
+                child: rows[i].$2(),
+              ),
+              childCount: rows.length,
+              // With keys but no way to look one up, the sliver can only ask
+              // "what is at index N?" — so a row inserted above still forces
+              // everything below it to be rebuilt from scratch. This lets it
+              // find the row it already has and simply move it: the shelves
+              // below an arriving row keep their elements, their rail offsets
+              // and their decoded artwork, and nothing on screen flinches.
+              findChildIndexCallback: (key) {
+                if (key is! ValueKey<String>) return null;
+                final i = rows.indexWhere((r) => r.$1 == key.value);
+                return i < 0 ? null : i;
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -369,7 +465,8 @@ class _OfflineHome extends ConsumerWidget {
     return AuroraRowScope(
       child: ListView(
         padding: EdgeInsets.only(
-            top: Aurora.topPad(context), bottom: Aurora.bottomPad(context) + 40),
+            top: Aurora.topPad(context),
+            bottom: Aurora.bottomPad(context) + 40),
         children: [
           _OfflineBillboard(lib: lib, onRetry: onRetry),
           if (lib.movies.isNotEmpty)
@@ -555,8 +652,7 @@ class _OfflineTile extends StatelessWidget {
             Text(subtitle,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style:
-                    const TextStyle(fontSize: 11, color: Aurora.textFaint)),
+                style: const TextStyle(fontSize: 11, color: Aurora.textFaint)),
           ],
         ),
       ),
@@ -596,7 +692,8 @@ class _EmptyHome extends StatelessWidget {
               'Add a source, or connect Real-Debrid, Trakt and TMDB to fill '
               'your home.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Aurora.textDim, fontSize: 14, height: 1.4),
+              style:
+                  TextStyle(color: Aurora.textDim, fontSize: 14, height: 1.4),
             ),
             const SizedBox(height: 24),
             SizedBox(
@@ -614,7 +711,8 @@ class _EmptyHome extends StatelessWidget {
                   child: const Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.settings_rounded, size: 20, color: Colors.white),
+                      Icon(Icons.settings_rounded,
+                          size: 20, color: Colors.white),
                       SizedBox(width: 10),
                       Text('Open Settings',
                           style: TextStyle(
@@ -638,11 +736,18 @@ class _EmptyHome extends StatelessWidget {
 // ---------------------------------------------------------------------------
 
 class _Billboard extends ConsumerStatefulWidget {
-  const _Billboard({required this.items, this.onFocusTop});
+  const _Billboard({required this.items, this.onFocusTop, this.onScreen});
   final List<StreamItem> items;
 
   /// Called when focus lands on the hero — snaps the page to the very top.
   final VoidCallback? onFocusTop;
+
+  /// "Is the hero actually being looked at right now?" — false once the page
+  /// is scrolled down past it. The ambient rotation asks before advancing:
+  /// crossfading two full-screen backdrops (and decoding the next one) behind
+  /// a shelf the user is currently navigating buys nothing and costs a frame
+  /// on a TV box, which is exactly where it was noticed.
+  final bool Function()? onScreen;
 
   @override
   ConsumerState<_Billboard> createState() => _BillboardState();
@@ -650,6 +755,7 @@ class _Billboard extends ConsumerStatefulWidget {
 
 class _BillboardState extends ConsumerState<_Billboard> {
   int _index = 0;
+
   /// Backdrops already warmed, so a rebuild never re-fires the precache.
   final Set<String> _warmed = {};
   bool _heroFocused = false;
@@ -667,6 +773,7 @@ class _BillboardState extends ConsumerState<_Billboard> {
       if (!mounted || _compact || _heroFocused || widget.items.length < 2) {
         return;
       }
+      if (!(widget.onScreen?.call() ?? true)) return;
       _go(1);
     });
   }
@@ -761,7 +868,8 @@ class _BillboardState extends ConsumerState<_Billboard> {
               left: 0,
               right: 0,
               bottom: 14,
-              child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              child:
+                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                 for (var i = 0; i < widget.items.length; i++)
                   AnimatedContainer(
                     duration: Aurora.normal,
@@ -780,6 +888,14 @@ class _BillboardState extends ConsumerState<_Billboard> {
       ),
     );
   }
+
+  Widget _heroArt(String? art, double w, double h, String title) => AuroraImage(
+        url: art,
+        width: w,
+        height: h,
+        radius: 0,
+        fallbackText: title,
+      );
 
   Widget _buildWide(BuildContext context) {
     final size = MediaQuery.of(context).size;
@@ -818,8 +934,13 @@ class _BillboardState extends ConsumerState<_Billboard> {
     }
     final synopsis = bundle?.overview;
     final omdb = bundle?.omdb;
-    final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    final isFav = item.id != null && favs.contains(item.id);
+    // One bool, not the whole set: watching favouriteIds whole rebuilt the
+    // entire hero — backdrop, scrims, metadata column — every time any
+    // favourite anywhere changed.
+    final id = item.id;
+    final isFav = id != null &&
+        ref.watch(favoriteIdsProvider
+            .select((v) => v.valueOrNull?.contains(id) ?? false));
     final title = cleanTitle(item.name).title;
     final meta = <String>[
       if (omdb?.year != null && omdb!.year!.isNotEmpty) omdb.year!,
@@ -849,171 +970,187 @@ class _BillboardState extends ConsumerState<_Billboard> {
             _go(vx < 0 ? 1 : -1);
           },
           child: Stack(fit: StackFit.expand, children: [
-        // Backdrop with a slow settle (Ken Burns lite) — plain, undecorated
-        // image. The fade to the page is handled by exactly ONE scrim below.
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 700),
-          switchInCurve: Curves.easeOut,
-          switchOutCurve: Curves.easeIn,
-          child: SizedBox(
-            key: ValueKey(art ?? item.name),
-            width: size.width,
-            height: h,
-            child: TweenAnimationBuilder<double>(
-              tween: Tween(begin: 1.055, end: 1.0),
-              duration: const Duration(seconds: 15),
-              curve: Curves.easeOut,
-              builder: (context, scale, child) => Transform.scale(
-                  scale: scale,
-                  alignment: Alignment.bottomCenter,
-                  child: child),
-              child: AuroraImage(
-                url: art,
-                width: size.width,
-                height: h,
-                radius: 0,
-                fallbackText: title,
+            // Backdrop with a slow settle (Ken Burns lite) — plain, undecorated
+            // image. The fade to the page is handled by exactly ONE scrim below.
+            //
+            // Inside a RepaintBoundary, and this is not decoration. The hero lives
+            // in a SliverToBoxAdapter, which — unlike SliverList's children —
+            // wraps nothing in a boundary of its own, so the nearest one going up
+            // was the viewport itself: every frame of the crossfade and every
+            // frame of the zoom was re-rasterising the ENTIRE home page, shelves
+            // and all. On a TV box that is the whole frame budget, and it was
+            // happening continuously, because the deck restarts the zoom every
+            // fifteen seconds forever. One boundary confines it to the hero's own
+            // layer, which is the difference between "home stutters" and "home is
+            // smooth while the hero animates".
+            RepaintBoundary(
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 700),
+                switchInCurve: Curves.easeOut,
+                switchOutCurve: Curves.easeIn,
+                child: SizedBox(
+                  key: ValueKey(art ?? item.name),
+                  width: size.width,
+                  height: h,
+                  // No Ken Burns on a television. A fifteen-second transform over
+                  // a full-screen backdrop is a permanent animation — the box
+                  // never gets an idle frame, and the zoom is a refinement nobody
+                  // sitting ten feet away can see anyway. The crossfade stays; it
+                  // is bounded, occasional, and it's the part that reads.
+                  child: DeviceClass.isTv
+                      ? _heroArt(art, size.width, h, title)
+                      : TweenAnimationBuilder<double>(
+                          tween: Tween(begin: 1.055, end: 1.0),
+                          duration: const Duration(seconds: 15),
+                          curve: Curves.easeOut,
+                          builder: (context, scale, child) => Transform.scale(
+                              scale: scale,
+                              alignment: Alignment.bottomCenter,
+                              child: child),
+                          child: _heroArt(art, size.width, h, title),
+                        ),
+                ),
               ),
             ),
-          ),
-        ),
-        // Single, monotonic bottom-to-top scrim: fully transparent over the
-        // top ~40% (image shows clean), then one continuous ramp to the fully
-        // opaque page colour by the bottom edge. Deliberately ONE gradient —
-        // the previous approach paired this with a second fade baked into the
-        // image itself (a ShaderMask), and the two were never quite in step:
-        // wherever both happened to be only partially opaque at the same
-        // height, the image's true (bright) colour punched through as a
-        // visible band. One gradient can't have that kind of gap — every
-        // step down is provably at least as opaque as the last.
-        const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.transparent,
-                Colors.transparent,
-                Color(0xFF06070B),
-                Color(0xFF06070B),
-              ],
-              stops: [0.0, 0.4, 0.92, 1.0],
-            ),
-          ),
-        ),
-        const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-              colors: [Color(0xCC06070B), Color(0x0006070B)],
-              stops: [0.0, 0.62],
-            ),
-          ),
-        ),
-        // Metadata column
-        Positioned(
-          left: margin,
-          right: margin,
-          bottom: 34,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Eyebrow(item.kind == StreamKind.series
-                  ? 'Featured series'
-                  : '#${_index + 1} in movies this week'),
-              const SizedBox(height: 10),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 700),
-                child: Text(title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: Aurora.display),
+            // Single, monotonic bottom-to-top scrim: fully transparent over the
+            // top ~40% (image shows clean), then one continuous ramp to the fully
+            // opaque page colour by the bottom edge. Deliberately ONE gradient —
+            // the previous approach paired this with a second fade baked into the
+            // image itself (a ShaderMask), and the two were never quite in step:
+            // wherever both happened to be only partially opaque at the same
+            // height, the image's true (bright) colour punched through as a
+            // visible band. One gradient can't have that kind of gap — every
+            // step down is provably at least as opaque as the last.
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.transparent,
+                    Colors.transparent,
+                    Color(0xFF06070B),
+                    Color(0xFF06070B),
+                  ],
+                  stops: [0.0, 0.4, 0.92, 1.0],
+                ),
               ),
-              const SizedBox(height: 12),
-              Row(children: [
-                RatingsStrip(info: omdb, fallbackRating: item.rating),
-                if (omdb != null && meta.isNotEmpty) ...[
-                  const SizedBox(width: 14),
-                  Flexible(child: MetaLine(meta)),
+            ),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: [Color(0xCC06070B), Color(0x0006070B)],
+                  stops: [0.0, 0.62],
+                ),
+              ),
+            ),
+            // Metadata column
+            Positioned(
+              left: margin,
+              right: margin,
+              bottom: 34,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Eyebrow(item.kind == StreamKind.series
+                      ? 'Featured series'
+                      : '#${_index + 1} in movies this week'),
+                  const SizedBox(height: 10),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 700),
+                    child: Text(title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Aurora.display),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(children: [
+                    RatingsStrip(info: omdb, fallbackRating: item.rating),
+                    if (omdb != null && meta.isNotEmpty) ...[
+                      const SizedBox(width: 14),
+                      Flexible(child: MetaLine(meta)),
+                    ],
+                  ]),
+                  if (synopsis != null) ...[
+                    const SizedBox(height: 12),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 620),
+                      child: Text(synopsis,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Aurora.body),
+                    ),
+                  ],
+                  const SizedBox(height: 20),
+                  Row(
+                      children: [
+                    // autoScroll: false — the hero owns the page scroll (snaps to
+                    // the very top on focus via _onHeroFocus); the reveal glide
+                    // must not fight that or Up settles short of offset 0.
+                    AuroraPillButton(
+                      label: 'Play',
+                      icon: Icons.play_arrow_rounded,
+                      primary: true,
+                      autofocus: true,
+                      autoScroll: false,
+                      onLeft: () => _go(-1),
+                      onUp: _upToNav,
+                      onPressed: () => _playDirect(item),
+                    ),
+                    const SizedBox(width: 12),
+                    AuroraPillButton(
+                      label: 'Details',
+                      icon: Icons.info_outline_rounded,
+                      autoScroll: false,
+                      onUp: _upToNav,
+                      onPressed: () => openAuroraItem(context, ref, item),
+                    ),
+                    const SizedBox(width: 12),
+                    AuroraPillButton(
+                      label: isFav ? 'In My List' : 'My List',
+                      icon: isFav ? Icons.check_rounded : Icons.add_rounded,
+                      autoScroll: false,
+                      onRight: () => _go(1),
+                      onUp: _upToNav,
+                      onPressed: () => setFavorite(ref, item, !isFav),
+                    ),
+                  ].map((w) {
+                    // Track hero focus through the action row so ambient rotation
+                    // pauses the moment the user is interacting.
+                    return Focus(
+                      skipTraversal: true,
+                      canRequestFocus: false,
+                      onFocusChange: _onHeroFocus,
+                      child: w,
+                    );
+                  }).toList()),
                 ],
-              ]),
-              if (synopsis != null) ...[
-                const SizedBox(height: 12),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 620),
-                  child: Text(synopsis,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Aurora.body),
-                ),
-              ],
-              const SizedBox(height: 20),
-              Row(children: [
-                // autoScroll: false — the hero owns the page scroll (snaps to
-                // the very top on focus via _onHeroFocus); the reveal glide
-                // must not fight that or Up settles short of offset 0.
-                AuroraPillButton(
-                  label: 'Play',
-                  icon: Icons.play_arrow_rounded,
-                  primary: true,
-                  autofocus: true,
-                  autoScroll: false,
-                  onLeft: () => _go(-1),
-                  onUp: _upToNav,
-                  onPressed: () => _playDirect(item),
-                ),
-                const SizedBox(width: 12),
-                AuroraPillButton(
-                  label: 'Details',
-                  icon: Icons.info_outline_rounded,
-                  autoScroll: false,
-                  onUp: _upToNav,
-                  onPressed: () => openAuroraItem(context, ref, item),
-                ),
-                const SizedBox(width: 12),
-                AuroraPillButton(
-                  label: isFav ? 'In My List' : 'My List',
-                  icon: isFav ? Icons.check_rounded : Icons.add_rounded,
-                  autoScroll: false,
-                  onRight: () => _go(1),
-                  onUp: _upToNav,
-                  onPressed: () => setFavorite(ref, item, !isFav),
-                ),
-              ].map((w) {
-                // Track hero focus through the action row so ambient rotation
-                // pauses the moment the user is interacting.
-                return Focus(
-                  skipTraversal: true,
-                  canRequestFocus: false,
-                  onFocusChange: _onHeroFocus,
-                  child: w,
-                );
-              }).toList()),
-            ],
-          ),
-        ),
-        // Page dots
-        Positioned(
-          right: margin,
-          bottom: 36,
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            for (var i = 0; i < widget.items.length; i++)
-              AnimatedContainer(
-                duration: Aurora.normal,
-                margin: const EdgeInsets.symmetric(horizontal: 3),
-                width: i == _index ? 20 : 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  color: i == _index ? Colors.white : const Color(0x4DFFFFFF),
-                  borderRadius: BorderRadius.circular(3),
-                ),
               ),
+            ),
+            // Page dots
+            Positioned(
+              right: margin,
+              bottom: 36,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                for (var i = 0; i < widget.items.length; i++)
+                  AnimatedContainer(
+                    duration: Aurora.normal,
+                    margin: const EdgeInsets.symmetric(horizontal: 3),
+                    width: i == _index ? 20 : 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color:
+                          i == _index ? Colors.white : const Color(0x4DFFFFFF),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+              ]),
+            ),
           ]),
         ),
-      ]),
-      ),
       ),
     );
   }
@@ -1024,8 +1161,7 @@ class _BillboardSkeleton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final h =
-        (MediaQuery.of(context).size.height * 0.66).clamp(420.0, 680.0);
+    final h = (MediaQuery.of(context).size.height * 0.66).clamp(420.0, 680.0);
     return Container(
       height: h,
       decoration: const BoxDecoration(
@@ -1232,8 +1368,11 @@ _CatStyle _styleFor(String name) {
         Color(0xFFFF7A4D), _Motif.rays, Icons.local_fire_department_rounded);
   }
   if (has('comedy')) {
-    return const _CatStyle(Color(0xFF2E1D02), Color(0xFF9A6B0C),
-        Color(0xFFFFD166), _Motif.bloom,
+    return const _CatStyle(
+        Color(0xFF2E1D02),
+        Color(0xFF9A6B0C),
+        Color(0xFFFFD166),
+        _Motif.bloom,
         Icons.sentiment_very_satisfied_rounded);
   }
   if (has('drama')) {
@@ -1310,21 +1449,28 @@ class _CategoriesRail extends ConsumerWidget {
           ref.watch(auroraTmdbGenresProvider(StreamKind.movie)).valueOrNull;
       if (genres == null || genres.isEmpty) return const SizedBox.shrink();
       for (final g in genres.take(12)) {
-        entries.add((g.name, () {
-          ref.read(auroraGenreProvider(StreamKind.movie).notifier).state = g.id;
-          auroraSwitchTab(ref, AuroraTab.movies);
-        }));
+        entries.add((
+          g.name,
+          () {
+            ref.read(auroraGenreProvider(StreamKind.movie).notifier).state =
+                g.id;
+            auroraSwitchTab(ref, AuroraTab.movies);
+          }
+        ));
       }
     } else {
       final cats =
           ref.watch(auroraCategoriesProvider(StreamKind.movie)).valueOrNull;
       if (cats == null || cats.isEmpty) return const SizedBox.shrink();
       for (final c in cats.take(12)) {
-        entries.add((c.name, () {
-          ref.read(auroraGroupProvider(StreamKind.movie).notifier).state =
-              c.name;
-          auroraSwitchTab(ref, AuroraTab.movies);
-        }));
+        entries.add((
+          c.name,
+          () {
+            ref.read(auroraGroupProvider(StreamKind.movie).notifier).state =
+                c.name;
+            auroraSwitchTab(ref, AuroraTab.movies);
+          }
+        ));
       }
     }
     if (entries.isEmpty) return const SizedBox.shrink();
@@ -1533,7 +1679,9 @@ class _MotifPainter extends CustomPainter {
         for (var i = 1; i <= 3; i++) {
           canvas.drawOval(
               Rect.fromCenter(
-                  center: Offset.zero, width: w * 0.5 * i, height: w * 0.19 * i),
+                  center: Offset.zero,
+                  width: w * 0.5 * i,
+                  height: w * 0.19 * i),
               stroke);
         }
         canvas.drawCircle(Offset.zero, w * 0.13, fill);
@@ -1599,7 +1747,8 @@ class _TraktShelf extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return AuroraShelf<TraktItem>(
       title: 'Trakt Watchlist',
-      leading: const Icon(Icons.check_circle, color: Color(0xFFED1C24), size: 16),
+      leading:
+          const Icon(Icons.check_circle, color: Color(0xFFED1C24), size: 16),
       items: items,
       rowHeight: width * 1.5 + 56,
       skeletonWidth: width,
@@ -1650,9 +1799,8 @@ class _TraktCard extends ConsumerWidget {
               ref,
               StreamItem(
                 playlistId: pl!.id!,
-                kind: item.type == 'show'
-                    ? StreamKind.series
-                    : StreamKind.movie,
+                kind:
+                    item.type == 'show' ? StreamKind.series : StreamKind.movie,
                 name: item.title,
                 logo: poster,
                 url: '',
@@ -1693,7 +1841,6 @@ class _TraktCard extends ConsumerWidget {
     );
   }
 }
-
 
 /// A home row whose provider subscription happens at INFLATION time, not at
 /// page build — the mechanism that makes below-fold rows genuinely lazy.

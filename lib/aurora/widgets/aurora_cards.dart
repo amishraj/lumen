@@ -10,6 +10,36 @@ import '../aurora_theme.dart';
 import 'aurora_badges.dart';
 import 'aurora_image.dart';
 
+// ---------------------------------------------------------------------------
+// Per-card state, subscribed one answer at a time
+// ---------------------------------------------------------------------------
+//
+// A card needs three facts about its title: seen, how far in, and is there a
+// copy on the device. All three live in whole-library providers that get
+// invalidated together — by the account sync, by the Trakt refresh, by every
+// return from the player. Read whole, that re-emission rebuilds every card on
+// every mounted page; read through `select`, Riverpod compares the extracted
+// value and rebuilds only the cards whose own answer moved.
+
+bool _watched(WidgetRef ref, StreamItem item) {
+  final id = item.id;
+  if (id == null) return false;
+  return ref.watch(
+      watchedIdsProvider.select((v) => v.valueOrNull?.contains(id) ?? false));
+}
+
+double? _fraction(WidgetRef ref, StreamItem item) {
+  final id = item.id;
+  if (id == null) return null;
+  return ref.watch(progressFractionsProvider.select((v) => v.valueOrNull?[id]));
+}
+
+bool _downloaded(WidgetRef ref, StreamItem item) {
+  if (item.kind == StreamKind.live) return false;
+  return ref.watch(downloadedTitleKeysProvider.select((keys) =>
+      hasOfflineCopy(keys, item.name, isShow: item.kind == StreamKind.series)));
+}
+
 /// 2:3 poster card — the default card for movies & shows. Title sits under
 /// the art (IPTV libraries are full of missing/typographic posters, so a
 /// naked grid would be unbrowsable). Watched/progress overlays included.
@@ -35,20 +65,23 @@ class AuroraPosterCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final h = width * 1.5;
-    final watched = item.id != null &&
-        (ref.watch(watchedIdsProvider).valueOrNull?.contains(item.id) ?? false);
-    final fraction = item.id == null
-        ? null
-        : ref.watch(progressFractionsProvider).valueOrNull?[item.id];
+    // Every one of these is read through `select`, and on a page of shelves
+    // that is the difference between a smooth refresh and a visible one.
+    // Watching the provider whole means the card rebuilds whenever the
+    // provider re-emits AT ALL — and a sync, a Trakt pull or coming back from
+    // the player invalidates all three at once, so every card on every
+    // mounted page rebuilt (twice: loading, then data) for a set whose answer
+    // for THIS title almost never changed. `select` narrows the subscription
+    // to this card's own bool/double, so only the cards that actually changed
+    // repaint. See [AuroraWideCard], which does the same.
+    final watched = _watched(ref, item);
+    final fraction = _fraction(ref, item);
     final parts = item.kind == StreamKind.live
         ? TitleParts(item.name, null)
         : cleanTitle(item.name);
     // "There's a copy of this on the device" — the minimal indicator that
-    // makes the always-prefer-the-download rule visible instead of magic. One
-    // shared set, so a shelf of posters costs a single subscription.
-    final downloaded = item.kind != StreamKind.live &&
-        hasOfflineCopy(ref.watch(downloadedTitleKeysProvider), item.name,
-            isShow: item.kind == StreamKind.series);
+    // makes the always-prefer-the-download rule visible instead of magic.
+    final downloaded = _downloaded(ref, item);
 
     return AuroraFocusable(
       autofocus: autofocus,
@@ -139,15 +172,10 @@ class AuroraWideCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final h = width * 9 / 16;
-    final watched = item.id != null &&
-        (ref.watch(watchedIdsProvider).valueOrNull?.contains(item.id) ?? false);
-    final fraction = item.id == null
-        ? null
-        : ref.watch(progressFractionsProvider).valueOrNull?[item.id];
+    final watched = _watched(ref, item);
+    final fraction = _fraction(ref, item);
     final parts = cleanTitle(item.name);
-    final downloaded = item.kind != StreamKind.live &&
-        hasOfflineCopy(ref.watch(downloadedTitleKeysProvider), item.name,
-            isShow: item.kind == StreamKind.series);
+    final downloaded = _downloaded(ref, item);
     // A finished item never offers "Resume" — watched wins over a stale
     // ≥90% resume point (see AuroraPosterCard).
     final resumable =
@@ -217,8 +245,8 @@ class AuroraWideCard extends ConsumerWidget {
                 opacity: focused ? 1 : 0,
                 child: Center(
                   child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 14, vertical: 7),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                     decoration: BoxDecoration(
                       color: const Color(0xD9FFFFFF),
                       borderRadius: BorderRadius.circular(20),

@@ -69,11 +69,23 @@ bool auroraUpToNav(FocusNode from) {
 /// a disposed page, or one the user has since taken charge of, stops the walk.
 /// Bounded by [maxSteps] and by the scroll position refusing to move, so it
 /// always terminates — including on a list where the card never materialises.
+///
+/// [fraction] — "the target is about this far down the list", 0..1 — is what
+/// keeps the walk short. Without it each step is one viewport, so episode 100
+/// of an anime season costs a dozen-plus frames, and each of those frames
+/// builds and DECODES a whole viewport of episode stills that nobody will
+/// ever see: a visible freeze on opening the show and a spike of image memory
+/// on exactly the boxes that can least afford one. With it, the first jump
+/// aims straight at the target using the list's own extent estimate (which is
+/// derived from the children built so far, and sharpens with every jump), so
+/// the usual case is one jump and done. It is a hint, never a contract: if it
+/// aims short the walk carries on from there.
 void auroraRevealAndFocus({
   required ScrollController controller,
   required GlobalKey target,
   required FocusNode focus,
   required bool Function() alive,
+  double? fraction,
   double alignment = 0.25,
   Duration duration = const Duration(milliseconds: 420),
   int maxSteps = 40,
@@ -84,7 +96,9 @@ void auroraRevealAndFocus({
     final ctx = target.currentContext;
     if (ctx != null) {
       Scrollable.ensureVisible(ctx,
-              duration: duration, curve: Curves.easeOutCubic, alignment: alignment)
+              duration: duration,
+              curve: Curves.easeOutCubic,
+              alignment: alignment)
           .whenComplete(() {
         if (!alive() || !InputMode.keyboard.value) return;
         // Gone again — the user scrolled it out of the viewport during the
@@ -96,8 +110,16 @@ void auroraRevealAndFocus({
     }
     if (step >= maxSteps) return; // give up quietly rather than spin
     final pos = controller.position;
-    final next = (pos.pixels + pos.viewportDimension * 0.8)
+    // Aim, then walk. The estimate is only ever allowed to move us FORWARD
+    // and never past the end, so a bad hint degrades to the plain walk rather
+    // than to an oscillation.
+    var next = (pos.pixels + pos.viewportDimension * 0.8)
         .clamp(0.0, pos.maxScrollExtent);
+    if (fraction != null && fraction > 0) {
+      final aimed =
+          (pos.maxScrollExtent * fraction).clamp(0.0, pos.maxScrollExtent);
+      if (aimed > next) next = aimed;
+    }
     if (next <= pos.pixels) return; // already at the end — nothing below
     controller.jumpTo(next);
     auroraRevealAndFocus(
@@ -105,6 +127,7 @@ void auroraRevealAndFocus({
       target: target,
       focus: focus,
       alive: alive,
+      fraction: fraction,
       alignment: alignment,
       duration: duration,
       maxSteps: maxSteps,
@@ -261,8 +284,8 @@ class _AuroraFocusableState extends State<AuroraFocusable> {
       } else {
         return; // comfortably visible
       }
-      final target = (pos.pixels + delta)
-          .clamp(pos.minScrollExtent, pos.maxScrollExtent);
+      final target =
+          (pos.pixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
       if ((target - pos.pixels).abs() < 2) return;
       pos.animateTo(target,
           duration: const Duration(milliseconds: 320),
@@ -388,7 +411,9 @@ class _AuroraFocusableState extends State<AuroraFocusable> {
 /// direction, then the horizontally closest card within it — the "always lands
 /// one row up/down, under your thumb" behaviour TV UIs expect.
 ///
-/// Purely additive: Left/Right and any case with no candidate fall straight
+/// Left/Right is handled too, but only within the row the remote is already
+/// on, and only to change how it moves rather than where it lands — see
+/// [inDirection]. Purely additive: any case with no candidate falls straight
 /// through to the default policy, so it can never trap focus or regress tab
 /// order. Focus is moved with a bare requestFocus() (no zero-duration
 /// ensureVisible), leaving [AuroraFocusable]'s glide to scroll smoothly.
@@ -438,6 +463,48 @@ class AuroraRowTraversalPolicy extends ReadingOrderTraversalPolicy {
       // nav and snap the page to the top — never fall through to the default
       // policy, which escapes this page's scope to a spatially-nearest tab.
       if (direction == TraversalDirection.up && auroraUpToNav(currentNode)) {
+        return true;
+      }
+      return super.inDirection(currentNode, direction);
+    }
+
+    // Left/Right along the row the remote is already on.
+    //
+    // This exists for the motion, not the destination — the default policy
+    // picks the same card. What it also does is call ensureVisible with a
+    // ZERO duration first, so the rail teleports the minimum distance needed
+    // to expose the card, and only then does [AuroraFocusable]'s glide start
+    // easing it toward centre from wherever that teleport left it. Two moves
+    // for one press, the first of them instant: that is the roughness in a
+    // held-down Right along a shelf. A bare requestFocus leaves the glide as
+    // the only thing that moves the rail, so the whole traversal is one
+    // continuous ease.
+    //
+    // Strictly same-band: a candidate has to sit on the row we are already
+    // on. Anything else (the ends of a rail, a header, a control that is not
+    // in a row at all) finds nothing and falls through to the default policy
+    // untouched, so this can neither trap focus nor invent a destination.
+    final scope = currentNode.nearestScope;
+    if (scope != null) {
+      final cur = currentNode.rect;
+      final right = direction == TraversalDirection.right;
+      final band = cur.height * 0.5 < 8.0 ? 8.0 : cur.height * 0.5;
+      FocusNode? best;
+      var bestH = double.infinity;
+      for (final n in scope.traversalDescendants) {
+        if (n == currentNode || !n.canRequestFocus || n.skipTraversal) continue;
+        final r = n.rect;
+        if (r.isEmpty) continue;
+        if ((r.center.dy - cur.center.dy).abs() > band) continue;
+        final dx = r.center.dx - cur.center.dx;
+        if (right ? dx <= 2 : dx >= -2) continue; // wrong direction
+        if (dx.abs() < bestH) {
+          bestH = dx.abs();
+          best = n;
+        }
+      }
+      if (best != null) {
+        best.requestFocus();
         return true;
       }
     }

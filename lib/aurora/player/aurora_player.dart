@@ -29,7 +29,6 @@ import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_image.dart';
 import '../widgets/aurora_panel.dart';
 import '../widgets/aurora_source_sheet.dart';
-import 'playback_session.dart';
 
 /// Structured identity of what's playing (for scrobbling + Real-Debrid switch).
 /// [episodes] holds (season, episode) per queue index for series; [iptvUrl] is
@@ -81,34 +80,7 @@ class AuroraPlayerScreen extends ConsumerStatefulWidget {
     this.startIndex = 0,
     this.playContext,
     this.resumeFraction,
-    this.restoredUrls,
   });
-
-  /// Re-open exactly what was playing when the app died — see
-  /// [PlaybackSession].
-  ///
-  /// Always comes back PAUSED, on the frame it was interrupted at, with the
-  /// controls up. Honouring "it was playing" instead would mean a launch that
-  /// starts making noise on its own, which is the wrong thing to do to someone
-  /// who may have force-quit deliberately; one press resumes.
-  factory AuroraPlayerScreen.restore(PlaybackSession s) => AuroraPlayerScreen(
-        item: s.item!,
-        queue: s.queue,
-        startIndex: s.index,
-        resumeFraction: s.fraction,
-        restoredUrls: s.urls,
-        playContext: AuroraPlayContext(
-          title: s.title ?? s.item!.name,
-          isShow: s.isShow,
-          episodes: s.episodes,
-          overviews: s.overviews,
-          iptvUrl: s.iptvUrl,
-          // Only true when there IS a stored link: it was resolved once
-          // already, so if it has expired since, the dead-link path drops it
-          // and resolves fresh rather than showing an error.
-          rememberedUrl: s.urls.containsKey(s.index),
-        ),
-      );
 
   final StreamItem item;
   final List<StreamItem>? queue;
@@ -119,15 +91,8 @@ class AuroraPlayerScreen extends ConsumerStatefulWidget {
   /// cross-device resume decide.
   final double? resumeFraction;
 
-  /// Already-resolved stream urls by queue index, from a restored session.
-  /// Non-null is also what marks this player AS a restore: it starts paused on
-  /// the exact frame it was interrupted at, rather than at the usual
-  /// resume-point band.
-  final Map<int, String>? restoredUrls;
-
   @override
-  ConsumerState<AuroraPlayerScreen> createState() =>
-      _AuroraPlayerScreenState();
+  ConsumerState<AuroraPlayerScreen> createState() => _AuroraPlayerScreenState();
 }
 
 class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
@@ -168,6 +133,17 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   final List<StreamSubscription<dynamic>> _subs = [];
 
   bool _controlsVisible = true;
+
+  /// Is the chrome subtree still in the tree? Follows [_controlsVisible] up
+  /// immediately and down only once the fade has finished.
+  ///
+  /// Position events rebuild this screen once a second for the whole length
+  /// of a film, and that rebuild used to reach the entire control layer even
+  /// while it was faded fully out — a screen's worth of widgets built and
+  /// laid out every second to paint nothing. Dropping it once it is invisible
+  /// costs nothing visually (opacity is already 0) and hands the second back
+  /// to the decoder.
+  bool _chromeMounted = true;
   _Panel _panel = _Panel.none;
   Timer? _hideTimer;
   double _rate = 1.0;
@@ -372,15 +348,6 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
     if (widget.playContext?.rememberedUrl ?? false) {
       _usedRemembered.add(widget.startIndex);
     }
-    // A restored session brings its already-resolved links with it, so coming
-    // back costs no scrape at all. They are marked remembered so an expired
-    // one self-repairs through the dead-link path instead of erroring.
-    final restored = widget.restoredUrls;
-    if (restored != null) {
-      _urlOverrides.addAll(restored);
-      _usedRemembered.addAll(restored.keys);
-      _pausePending = true;
-    }
     // The app going out of sight is the last moment a doomed process reliably
     // gets — on a TV, usually the screensaver starting.
     WidgetsBinding.instance.addObserver(this);
@@ -529,14 +496,6 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   /// Per-queue-index URL overrides from the in-player source switch.
   final Map<int, String> _urlOverrides = {};
 
-  /// A restored session has to land on its own frame before it stops — set at
-  /// construction, cleared by the first position event that follows the resume
-  /// seek.
-  bool _pausePending = false;
-
-  /// True when this screen is a restored session rather than a fresh play.
-  bool get _restored => widget.restoredUrls != null;
-
   /// Indices playing a REMEMBERED link (stored last-played choice) — eligible
   /// for the drop-memory-and-resolve-fresh recovery when the link is dead.
   final Set<int> _usedRemembered = {};
@@ -613,7 +572,8 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
       _urlOverrides[_index] = best.url;
       _preferLabel = best.label;
       _usedRemembered.remove(_index);
-      _persistChoice(_index, best.url, label: best.label, quality: best.quality);
+      _persistChoice(_index, best.url,
+          label: best.label, quality: best.quality);
       return true;
     } catch (_) {
       return false;
@@ -809,8 +769,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
       }
       // A remembered link may have expired since it was stored — drop the
       // memory, resolve fresh ONCE, and retry before surfacing an error.
-      if (_usedRemembered.contains(_index) &&
-          !_freshRetried.contains(_index)) {
+      if (_usedRemembered.contains(_index) && !_freshRetried.contains(_index)) {
         _freshRetried.add(_index);
         final key = _choiceKeyAt(_index);
         if (key != null) {
@@ -846,8 +805,11 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
             ? movieProgressKey(cleanTitle(_current.name).title)
             : null);
     if (localKey != null) {
-      final all =
-          await ref.read(repositoryProvider).valueOrNull?.db.episodeProgressAll();
+      final all = await ref
+          .read(repositoryProvider)
+          .valueOrNull
+          ?.db
+          .episodeProgressAll();
       final ep = all?[localKey];
       if (ep != null && ep.fraction > 0.02 && ep.fraction < 0.97) {
         _resume = ep.fraction;
@@ -988,27 +950,16 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
       });
     }
 
-    // The resume band exists so a FRESH play never lands in the credits and
-    // never re-seeks a title barely started. A restore has neither problem —
-    // it is going back to the exact frame the app died on — so it opts out.
-    final lo = _restored ? 0.0 : 0.02;
-    final hi = _restored ? double.infinity : 0.9;
+    // The resume band: never land in the credits, never re-seek a title
+    // barely started.
     if (!_sought &&
         !_forceFromStart &&
         _resume != null &&
-        _resume! > lo &&
-        _resume! < hi) {
+        _resume! > 0.02 &&
+        _resume! < 0.9) {
       _sought = true;
       await _player.seek(
           Duration(milliseconds: (dur.inMilliseconds * _resume!).round()));
-    }
-    // ...and comes back paused on it, chrome up, one press from carrying on.
-    // Held until the seek has been issued (or ruled out) so the frame on
-    // screen is the one that was interrupted, not the opening titles.
-    if (_pausePending && (_sought || _forceFromStart)) {
-      _pausePending = false;
-      await _player.pause();
-      _showControls();
     }
     if ((pos.inMilliseconds - _lastSavedPosMs).abs() >= 5000) {
       _lastSavedPosMs = pos.inMilliseconds;
@@ -1037,7 +988,9 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   Duration get _checkpointInterval {
     if (_lastDurMs <= 0) return const Duration(minutes: 2);
     final twelfth = Duration(milliseconds: _lastDurMs ~/ 12);
-    if (twelfth < const Duration(seconds: 60)) return const Duration(seconds: 60);
+    if (twelfth < const Duration(seconds: 60)) {
+      return const Duration(seconds: 60);
+    }
     if (twelfth > const Duration(minutes: 4)) return const Duration(minutes: 4);
     return twelfth;
   }
@@ -1048,9 +1001,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   /// [resumeAfter] false when the app is on its way to the background — the
   /// un-pause half of the Trakt cycle would be claiming we are still watching.
   Future<void> _syncCheckpoint({bool resumeAfter = true}) async {
-    if (!_ownsPlayback) return;
-    unawaited(_writeSession());
-    if (_isLive || _lastDurMs <= 0) return;
+    if (!_ownsPlayback || _isLive || _lastDurMs <= 0) return;
     _saveLocalProgress(_lastPosMs, _lastDurMs);
     unawaited(_pushSync());
     await _scrobbleCheckpoint(resumeAfter: resumeAfter);
@@ -1089,48 +1040,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
         progressPct: _progressPct);
   }
 
-  /// Persist enough to re-open this exact screen after a kill. Cheap, and
-  /// deliberately unconditional on runtime being known — a live channel has no
-  /// position but is still worth coming back to.
-  Future<void> _writeSession() async {
-    if (!_ownsPlayback) return;
-    // Never write down a session that plays off this device. A downloaded
-    // file's path is only valid for THIS install — iOS reassigns the app
-    // container's UUID on every update — so a record written before an update
-    // would come back pointing at a path that no longer exists. The offline
-    // library is one click away and Continue Watching still has the progress,
-    // which is a much better trade than resurrecting a dead path.
-    if (_playingLocalFile) return;
-    try {
-      final repo = ref.read(repositoryProvider).valueOrNull;
-      if (repo == null) return;
-      final ctx = widget.playContext;
-      await savePlaybackSession(
-        repo,
-        PlaybackSession(
-          queue: _queue,
-          index: _index,
-          positionMs: _lastPosMs,
-          durationMs: _lastDurMs,
-          savedAt: DateTime.now().millisecondsSinceEpoch,
-          title: ctx?.title,
-          isShow: ctx?.isShow ?? false,
-          episodes: ctx?.episodes,
-          overviews: ctx?.overviews,
-          iptvUrl: ctx?.iptvUrl,
-          // Network links only, for the same reason: a sibling episode that
-          // happens to be downloaded contributes a path, not a url.
-          urls: {
-            for (final e in _urlOverrides.entries)
-              if (e.value.startsWith('http')) e.key: e.value
-          },
-        ),
-      );
-    } catch (_) {/* a restore record is a nicety, never a blocker */}
-  }
-
-  DateTime _lastBackgroundAt =
-      DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastBackgroundAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -1247,20 +1157,11 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
 
   /// Reset the checkpoint clock when a new title starts, so episode one's
   /// elapsed time doesn't make episode two checkpoint the instant it opens.
-  void _restartCheckpointClock() {
-    _lastCheckpointAt = DateTime.now();
-    unawaited(_writeSession());
-  }
+  void _restartCheckpointClock() => _lastCheckpointAt = DateTime.now();
 
   @override
   void dispose() {
     _checkpoint();
-    // This is the line that makes the restore record mean "interrupted".
-    // dispose runs on a deliberate exit — Back, or the queue finishing — and
-    // never when the OS kills the process, so clearing it here is exactly the
-    // distinction the next launch needs.
-    final repo = ref.read(repositoryProvider).valueOrNull;
-    if (repo != null) unawaited(clearPlaybackSession(repo));
     WidgetsBinding.instance.removeObserver(this);
     if (_brightnessTouched) {
       // Hand the system its brightness back — the override was player-only.
@@ -1292,7 +1193,12 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
 
   void _showControls({bool focusFirst = true}) {
     if (!mounted) return;
-    if (!_controlsVisible) setState(() => _controlsVisible = true);
+    if (!_controlsVisible || !_chromeMounted) {
+      setState(() {
+        _controlsVisible = true;
+        _chromeMounted = true;
+      });
+    }
     _resetHideTimer();
     if (focusFirst) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1324,6 +1230,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
     setState(() {
       _panel = p;
       _controlsVisible = true;
+      _chromeMounted = true;
     });
     _hideTimer?.cancel();
   }
@@ -1689,8 +1596,8 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
                         CircularProgressIndicator(color: Colors.white),
                         SizedBox(height: 16),
                         Text('Reconnecting to live stream…',
-                            style: TextStyle(
-                                color: Colors.white, fontSize: 13.5)),
+                            style:
+                                TextStyle(color: Colors.white, fontSize: 13.5)),
                       ]),
                     ),
                   )
@@ -1700,14 +1607,19 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
                 // Paused dim. Positioned.fill for the same reason as the
                 // panel scrim: a childless ColoredBox in a Stack lays out to
                 // Size.zero, so this has never actually dimmed anything.
+                //
+                // The alpha is animated, NOT an Opacity around a fixed colour.
+                // A partial Opacity over a subtree with no layer of its own
+                // means a full-screen saveLayer every frame of the fade —
+                // over decoded video, on a TV — to accomplish something a
+                // colour tween does for free.
                 Positioned.fill(
                   child: IgnorePointer(
-                    child: AnimatedOpacity(
+                    child: AnimatedContainer(
                       duration: Aurora.slow,
-                      opacity: (!_playing && !_buffering && _error == null)
-                          ? 1
-                          : 0,
-                      child: const ColoredBox(color: Color(0x40000000)),
+                      color: (!_playing && !_buffering && _error == null)
+                          ? const Color(0x40000000)
+                          : const Color(0x00000000),
                     ),
                   ),
                 ),
@@ -1719,13 +1631,28 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
                     child: AnimatedOpacity(
                       opacity: _controlsVisible ? 1 : 0,
                       duration: Aurora.normal,
-                      child: _Chrome(
-                        isFav: isFav,
-                        rdOn: rdOn,
-                        spinner: showSpinner,
-                        phone: phone,
-                        state: this,
-                      ),
+                      onEnd: () {
+                        if (mounted && !_controlsVisible && _chromeMounted) {
+                          setState(() => _chromeMounted = false);
+                        }
+                      },
+                      // Boundary inside the fade: the chrome covers the whole
+                      // frame, so without one every frame of every show/hide
+                      // re-rasterises all of it into an offscreen buffer the
+                      // size of the video. With one it rasters once and the
+                      // fade is a compositor opacity — which is why the
+                      // controls now appear over 4K without a hitch.
+                      child: _chromeMounted
+                          ? RepaintBoundary(
+                              child: _Chrome(
+                                isFav: isFav,
+                                rdOn: rdOn,
+                                spinner: showSpinner,
+                                phone: phone,
+                                state: this,
+                              ),
+                            )
+                          : const SizedBox.shrink(),
                     ),
                   ),
                 ),
@@ -1908,7 +1835,10 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
                       onSelect: _fetchingSubs ? () {} : _fetchOnlineSubs,
                     ),
                     const Divider(
-                        height: 12, color: Aurora.hairline, indent: 16, endIndent: 16),
+                        height: 12,
+                        color: Aurora.hairline,
+                        indent: 16,
+                        endIndent: 16),
                     Expanded(
                       child: _TrackList(
                         options: [
@@ -1921,8 +1851,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
                           // it is raw SRT data — so it needs its own row, or
                           // fetching one leaves the panel showing nothing
                           // selected while subtitles are plainly on screen.
-                          if (_subtitleChoice != null &&
-                              _subtitleChoice!.data)
+                          if (_subtitleChoice != null && _subtitleChoice!.data)
                             (
                               'Downloaded subtitle',
                               true,
@@ -2001,7 +1930,8 @@ class _Chrome extends StatelessWidget {
             left: 24,
             right: 24,
             bottom: 14,
-            child: state._isLive ? _LiveBanner(item: state._current) : _timeline(),
+            child:
+                state._isLive ? _LiveBanner(item: state._current) : _timeline(),
           ),
         ]),
       ),
@@ -2064,8 +1994,7 @@ class _Chrome extends StatelessWidget {
                   // is invisible by design — this is the one line that says
                   // which source you actually got, without becoming a banner.
                   if (state._playingLocalFile) ...[
-                    if (sub != null && sub.isNotEmpty)
-                      const SizedBox(width: 8),
+                    if (sub != null && sub.isNotEmpty) const SizedBox(width: 8),
                     const OfflineChip(dense: true),
                   ],
                 ]),
@@ -2114,7 +2043,8 @@ class _Chrome extends StatelessWidget {
         gap,
       ],
       AuroraIconButton(
-        icon: state._fill ? Icons.fit_screen_rounded : Icons.aspect_ratio_rounded,
+        icon:
+            state._fill ? Icons.fit_screen_rounded : Icons.aspect_ratio_rounded,
         tooltip: state._fill ? 'Fill' : 'Fit',
         active: state._fill,
         onActivity: state._resetHideTimer,
@@ -2148,9 +2078,7 @@ class _Chrome extends StatelessWidget {
       if (state._current.id != null) ...[
         gap,
         AuroraIconButton(
-          icon: isFav
-              ? Icons.favorite_rounded
-              : Icons.favorite_border_rounded,
+          icon: isFav ? Icons.favorite_rounded : Icons.favorite_border_rounded,
           active: isFav,
           tooltip: isFav ? 'Remove from My List' : 'Add to My List',
           onActivity: state._resetHideTimer,
@@ -2174,9 +2102,7 @@ class _Chrome extends StatelessWidget {
       ],
       AuroraIconButton(
         focusNode: state._playFocus,
-        icon: state._playing
-            ? Icons.pause_rounded
-            : Icons.play_arrow_rounded,
+        icon: state._playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
         size: 42,
         tooltip: state._playing ? 'Pause' : 'Play',
         onActivity: state._resetHideTimer,
@@ -2312,8 +2238,7 @@ class _AuroraTimeline extends StatelessWidget {
                           top: 0,
                           bottom: 0,
                           width: box.maxWidth * _frac(buffered),
-                          child:
-                              const ColoredBox(color: Color(0x40FFFFFF)),
+                          child: const ColoredBox(color: Color(0x40FFFFFF)),
                         ),
                         Positioned(
                           left: 0,
@@ -2630,8 +2555,7 @@ class _SeekFlash extends StatelessWidget {
             duration: Duration(milliseconds: on ? 110 : 360),
             curve: Curves.easeOut,
             child: Container(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
+              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
               decoration: const BoxDecoration(
                 color: Color(0x80000000),
                 shape: BoxShape.circle,
@@ -2757,13 +2681,13 @@ class _LiveBanner extends ConsumerWidget {
               const SizedBox(height: 4),
               if (item.tvgId != null && item.tvgId!.isNotEmpty)
                 const Text('Live broadcast',
-                  style: TextStyle(fontSize: 12.5, color: Aurora.textDim))
+                    style: TextStyle(fontSize: 12.5, color: Aurora.textDim))
               else
                 Text(item.groupTitle ?? 'Live broadcast',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 12.5, color: Aurora.textDim)),
+                    style:
+                        const TextStyle(fontSize: 12.5, color: Aurora.textDim)),
               const SizedBox(height: 2),
               const Text('CH− / CH+ or ▲ ▼ to zap · type a channel number',
                   style: TextStyle(fontSize: 10.5, color: Aurora.textFaint)),
@@ -2911,7 +2835,9 @@ class _QueueListState extends ConsumerState<_QueueList> {
   late final ScrollController _controller = ScrollController(
     initialScrollOffset: () {
       if (widget.episodes == null) {
-        return widget.currentIndex <= 2 ? 0.0 : (widget.currentIndex - 2) * 64.0;
+        return widget.currentIndex <= 2
+            ? 0.0
+            : (widget.currentIndex - 2) * 64.0;
       }
       final inSeason = _indicesFor(_currentSeason());
       final at = inSeason.indexOf(widget.currentIndex);
@@ -2961,14 +2887,12 @@ class _QueueListState extends ConsumerState<_QueueList> {
       );
     }
 
-    final seasons =
-        widget.episodes!.map((e) => e.$1).toSet().toList()..sort();
+    final seasons = widget.episodes!.map((e) => e.$1).toSet().toList()..sort();
     final season = _season ?? _currentSeason();
 
     // Watched state: local per-episode progress merged with Trakt history.
     final prog = ref.watch(episodeProgressProvider).valueOrNull ?? const {};
-    final cleanShow =
-        cleanTitle(widget.showTitle ?? '').title;
+    final cleanShow = cleanTitle(widget.showTitle ?? '').title;
     final trakt = cleanShow.isEmpty
         ? const <(int, int)>{}
         : (ref.watch(traktWatchedEpisodesProvider(cleanShow)).valueOrNull ??
@@ -3003,8 +2927,8 @@ class _QueueListState extends ConsumerState<_QueueList> {
                 onActivate: () => setState(() => _season = s),
                 builder: (context, focused) => AnimatedContainer(
                   duration: Aurora.fast,
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 14, vertical: 7),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                   decoration: BoxDecoration(
                     color: focused
                         ? Colors.white
@@ -3045,10 +2969,10 @@ class _QueueListState extends ConsumerState<_QueueList> {
             final i = indices[n];
             final it = widget.queue[i];
             final (s, e) = widget.episodes![i];
-            final overview = widget.overviews != null &&
-                    i < widget.overviews!.length
-                ? widget.overviews![i]
-                : null;
+            final overview =
+                widget.overviews != null && i < widget.overviews!.length
+                    ? widget.overviews![i]
+                    : null;
             return _EpisodeTile(
               item: it,
               episodeLabel: 'E$e',
@@ -3184,8 +3108,8 @@ class _TrackList extends StatelessWidget {
     if (options.isEmpty) {
       return const Padding(
         padding: EdgeInsets.all(24),
-        child:
-            Text('No tracks available.', style: TextStyle(color: Aurora.textDim)),
+        child: Text('No tracks available.',
+            style: TextStyle(color: Aurora.textDim)),
       );
     }
     // Always give the panel a focus target so the remote can enter it — audio
