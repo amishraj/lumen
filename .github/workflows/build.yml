@@ -11,6 +11,11 @@ on:
 permissions:
   contents: write
 
+# Pinned, not "latest stable": a newer Flutter can deprecate an API overnight
+# and fail the release on code that has not changed. Bump it deliberately.
+env:
+  FLUTTER_VERSION: "3.47.1"
+
 jobs:
   check:
     name: Analyze & test
@@ -20,6 +25,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       - run: flutter pub get
       - run: flutter analyze --fatal-infos
@@ -42,6 +48,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       - run: flutter pub get
       # Release keystore from repo secrets (see server/README.md → signing).
@@ -98,6 +105,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       - run: flutter config --enable-macos-desktop
       - run: flutter pub get
@@ -118,6 +126,37 @@ jobs:
         with:
           files: dist/*.zip
 
+  windows:
+    name: Windows (installer)
+    runs-on: windows-2022
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get
+      # Real SQLite, TLS, libmpv, downloads and full screen, on real Windows.
+      - name: Integration test
+        run: flutter test integration_test -d windows --dart-define=FIXTURES=$($PWD.Path.Replace('\','/'))/integration_test/fixtures
+      - run: flutter build windows --release
+      - name: Build installer
+        run: ./windows/installer/build.ps1
+      - name: Install and launch it
+        run: ./windows/installer/verify.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows
+          path: dist/
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.exe
+
   ios:
     name: iOS (unsigned IPA for sideloading)
     runs-on: macos-14
@@ -127,6 +166,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
       - run: flutter pub get
       # Unsigned build — install with AltStore / Sideloadly / your own cert.

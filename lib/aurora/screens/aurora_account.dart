@@ -424,6 +424,7 @@ class _DevicesList extends ConsumerWidget {
                 'android' => Icons.tv_rounded,
                 'ios' => Icons.phone_iphone_rounded,
                 'macos' => Icons.laptop_mac_rounded,
+                'windows' => Icons.laptop_windows_rounded,
                 _ => Icons.devices_rounded,
               },
               title: '${d['label'] ?? 'Device'}',

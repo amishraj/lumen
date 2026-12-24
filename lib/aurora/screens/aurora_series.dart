@@ -1013,7 +1013,7 @@ class _EpisodeCard extends StatelessWidget {
   /// meaning silently changed would be worse than the button it replaced.
   final bool editing;
 
-  /// Offline affordance (macOS / iOS): null hides it entirely.
+  /// Offline affordance (macOS / iOS / Windows): null hides it entirely.
   final Widget? downloadAction;
 
   final Episode episode;

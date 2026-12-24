@@ -8,6 +8,8 @@ import 'package:media_kit/media_kit.dart' hide Playlist;
 import 'aurora/aurora_theme.dart';
 import 'aurora/shell.dart';
 import 'data/models/models.dart';
+import 'platform/desktop_window.dart';
+import 'platform/windows_setup.dart';
 import 'shared/device_class.dart';
 import 'shared/input_mode.dart';
 import 'shared/screens/onboarding_flow.dart';
@@ -23,6 +25,8 @@ int? bootFirstFrameMs;
 void main() async {
   bootStopwatch.start();
   WidgetsFlutterBinding.ensureInitialized();
+  // Windows only: database engine + TLS roots, before anything needs either.
+  await initWindows();
   // Ask the platform whether this is a television before the first frame, so
   // nothing phone-only ever paints on a TV. One method call; failures leave
   // it false (see DeviceClass).
@@ -44,6 +48,7 @@ void main() async {
   MediaKit.ensureInitialized();
   // Track keyboard/remote vs pointer so focus highlights only show for the former.
   InputMode.install();
+  DesktopWindow.install();
   // Keep the reinstall vault fresh whenever an account/API setting changes,
   // wherever it changed from.
   CredentialVault.instance.installAutoSave();
