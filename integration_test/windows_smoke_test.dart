@@ -65,7 +65,12 @@ void main() {
       WidgetTester tester, String what, bool Function() done) async {
     final deadline = DateTime.now().add(const Duration(seconds: 30));
     while (!done()) {
-      if (DateTime.now().isAfter(deadline)) fail('Timed out: $what');
+      if (DateTime.now().isAfter(deadline)) {
+        final v = tester.view;
+        fail('Timed out: $what (view ${v.physicalSize}, '
+            'display ${v.display.size}, dpr ${v.devicePixelRatio}, '
+            'full screen ${DesktopWindow.fullscreen.value})');
+      }
       await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 100)));
       await tester.pump();
