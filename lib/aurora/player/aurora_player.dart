@@ -1183,9 +1183,18 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   /// elapsed time doesn't make episode two checkpoint the instant it opens.
   void _restartCheckpointClock() => _lastCheckpointAt = DateTime.now();
 
+  /// The closing checkpoint lives here, not in [dispose]: `ref` already throws
+  /// by the time dispose runs, and that throw used to abort the whole teardown
+  /// — final progress and Trakt stop unsent, stream listeners leaked, and
+  /// [PlaybackEngine.stopPlayback] never reached.
+  @override
+  void deactivate() {
+    _checkpoint();
+    super.deactivate();
+  }
+
   @override
   void dispose() {
-    _checkpoint();
     WidgetsBinding.instance.removeObserver(this);
     if (_brightnessTouched) {
       // Hand the system its brightness back — the override was player-only.
