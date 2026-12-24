@@ -20,6 +20,8 @@ import '../../state/playback_engine.dart';
 import '../../state/providers.dart';
 import '../../state/sync_providers.dart';
 import '../../state/scrub_thumbs.dart';
+import '../../platform/app_storage.dart';
+import '../../platform/desktop_window.dart';
 import '../../shared/device_class.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
@@ -272,6 +274,32 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   String? _qualityNotice;
   Timer? _qualityNoticeTimer;
 
+  /// Windows: full screen was entered from this player, so leaving the player
+  /// gives the window back. Full screen entered elsewhere (F11 while browsing)
+  /// is the user's standing choice and is left alone.
+  final bool _wasFullscreen = DesktopWindow.fullscreen.value;
+  DateTime? _lastTapAt;
+
+  void _onVideoTap() {
+    if (_locked) {
+      _pokeUnlockHint();
+      return;
+    }
+    // Double-click = full screen, detected by hand: a GestureDetector
+    // onDoubleTap would delay every single tap by 300 ms.
+    if (DesktopWindow.canFullscreen) {
+      final now = DateTime.now();
+      final last = _lastTapAt;
+      if (last != null && now.difference(last).inMilliseconds < 300) {
+        _lastTapAt = null;
+        DesktopWindow.toggle();
+        return;
+      }
+      _lastTapAt = now;
+    }
+    _controlsVisible ? _hideControls() : _showControls();
+  }
+
   final FocusNode _rootFocus = FocusNode(debugLabel: 'aurora-player-root');
   final FocusNode _playFocus = FocusNode(debugLabel: 'aurora-player-play');
 
@@ -515,12 +543,8 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   /// True when the bytes on screen are coming off this device rather than a
   /// network source. Cheap and honest: whatever url was actually handed to
   /// libmpv, not what we intended to play.
-  bool get _playingLocalFile {
-    final url = _urlOverrides[_index] ?? _current.url;
-    if (url.isEmpty) return false;
-    final scheme = Uri.tryParse(url)?.scheme ?? '';
-    return scheme.isEmpty || scheme == 'file';
-  }
+  bool get _playingLocalFile =>
+      isLocalMediaPath(_urlOverrides[_index] ?? _current.url);
 
   String? _choiceKeyAt(int i) {
     if (i < 0 || i >= _queue.length) return null;
@@ -1159,9 +1183,18 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   /// elapsed time doesn't make episode two checkpoint the instant it opens.
   void _restartCheckpointClock() => _lastCheckpointAt = DateTime.now();
 
+  /// The closing checkpoint lives here, not in [dispose]: `ref` already throws
+  /// by the time dispose runs, and that throw used to abort the whole teardown
+  /// — final progress and Trakt stop unsent, stream listeners leaked, and
+  /// [PlaybackEngine.stopPlayback] never reached.
+  @override
+  void deactivate() {
+    _checkpoint();
+    super.deactivate();
+  }
+
   @override
   void dispose() {
-    _checkpoint();
     WidgetsBinding.instance.removeObserver(this);
     if (_brightnessTouched) {
       // Hand the system its brightness back — the override was player-only.
@@ -1169,6 +1202,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
           .resetApplicationScreenBrightness()
           .catchError((_) {}));
     }
+    if (!_wasFullscreen) unawaited(DesktopWindow.setFullscreen(false));
     _unlockHintTimer?.cancel();
     _autoSubsTimer?.cancel();
     _brightness.dispose();
@@ -1575,9 +1609,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
             },
             child: GestureDetector(
               behavior: HitTestBehavior.translucent,
-              onTap: () => _locked
-                  ? _pokeUnlockHint()
-                  : (_controlsVisible ? _hideControls() : _showControls()),
+              onTap: _onVideoTap,
               child: Stack(children: [
                 Center(
                   child: _error != null
@@ -2083,6 +2115,20 @@ class _Chrome extends StatelessWidget {
           tooltip: isFav ? 'Remove from My List' : 'Add to My List',
           onActivity: state._resetHideTimer,
           onPressed: state._toggleFavorite,
+        ),
+      ],
+      if (DesktopWindow.canFullscreen) ...[
+        gap,
+        ValueListenableBuilder<bool>(
+          valueListenable: DesktopWindow.fullscreen,
+          builder: (_, full, __) => AuroraIconButton(
+            icon: full
+                ? Icons.fullscreen_exit_rounded
+                : Icons.fullscreen_rounded,
+            tooltip: full ? 'Exit full screen (Esc)' : 'Full screen (F11)',
+            onActivity: state._resetHideTimer,
+            onPressed: DesktopWindow.toggle,
+          ),
         ),
       ],
     ];

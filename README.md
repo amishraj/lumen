@@ -1,6 +1,6 @@
 # ⚡ Lumen
 
-A buttery-smooth personal IPTV player — one Flutter codebase for **Android, Google TV / Android TV, iOS, and macOS**. Inspired by [Lume](https://getlume.org), built to stay fluid with **40,000+ channels**.
+A buttery-smooth personal IPTV player — one Flutter codebase for **Android, Google TV / Android TV, iOS, macOS, and Windows**. Inspired by [Lume](https://getlume.org), built to stay fluid with **40,000+ channels**.
 
 > Lumen is a *player*. It plays the M3U playlists / Xtream Codes accounts **you** supply. It ships with no channels and no content.
 
@@ -98,6 +98,7 @@ Releases are built **in the cloud** by GitHub Actions — no local toolchain nee
    - `Lumen-universal.apk` — installs on any Android phone/tablet **and Google TV / Android TV**
    - `Lumen-arm64.apk` / `Lumen-armv7.apk` — smaller per-architecture builds
    - `Lumen-macOS.zip` — the macOS app
+   - `Lumen-Windows-Setup.exe` — installer for Windows 10/11 (64-bit), no admin rights needed
    - `Lumen-iOS-unsigned.ipa` — sideload with AltStore / Sideloadly
 3. Friends download from the repo's **Releases** page (or the landing page in `docs/`).
 
@@ -111,6 +112,13 @@ Releases are built **in the cloud** by GitHub Actions — no local toolchain nee
 flutter pub get
 flutter run                 # debug on a connected device/emulator
 flutter build apk --release # release APK
+```
+
+On Windows (needs Visual Studio with the C++ desktop workload):
+
+```powershell
+flutter build windows --release
+./windows/installer/build.ps1   # dist\Lumen-Windows-Setup.exe
 ```
 
 Requires Flutter 3.4+. Android build needs ~2 GB free disk for the first build (libmpv native libs + Gradle caches).

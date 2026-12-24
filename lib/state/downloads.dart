@@ -3,16 +3,16 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../data/models/models.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/sources/realdebrid_service.dart';
+import '../platform/app_storage.dart';
 import '../shared/title_keys.dart';
 import '../shared/title_utils.dart';
 import 'providers.dart';
 
-/// Offline downloads (macOS / iOS): fetch a resolved stream to local storage
+/// Offline downloads (macOS / iOS / Windows): fetch a resolved stream to local storage
 /// so it plays with no network at all — the flight case.
 ///
 /// Split deliberately in two layers:
@@ -31,7 +31,8 @@ import 'providers.dart';
 /// Where downloads exist as a product surface. The ask is desktop-and-pocket
 /// offline viewing; TV boxes have neither the storage habits nor the UI for
 /// managing gigabytes of files.
-bool get downloadsSupported => Platform.isMacOS || Platform.isIOS;
+bool get downloadsSupported =>
+    Platform.isMacOS || Platform.isIOS || Platform.isWindows;
 
 /// Where a task is in its life. Stored as the string name in the DB.
 enum DownloadStatus { queued, active, paused, done, error }
@@ -54,7 +55,7 @@ class DownloadPaths {
   /// Set once at manager start-up, so the sync [absolute] below can work from
   /// widget code without an await on every row.
   static Future<void> prime() async {
-    final base = await getApplicationSupportDirectory();
+    final base = await appDataDirectory();
     final dir = Directory('${base.path}/downloads');
     if (!await dir.exists()) await dir.create(recursive: true);
     final art = Directory('${dir.path}/art');

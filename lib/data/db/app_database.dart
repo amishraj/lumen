@@ -4,9 +4,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 
+import '../../platform/app_storage.dart';
 import '../../shared/title_keys.dart' as tk;
 import '../models/models.dart';
 import '../sync/merge.dart';
@@ -45,11 +45,11 @@ class AppDatabase {
   static void resetForTest() => _instance = null;
 
   /// [overridePath] is for tests (sqflite_common_ffi + a temp file); the app
-  /// always resolves the platform support directory.
+  /// always resolves [appDataDirectory].
   static Future<AppDatabase> open({String? overridePath}) async {
     if (_instance != null) return _instance!;
     final path = overridePath ??
-        p.join((await getApplicationSupportDirectory()).path, 'lumen.db');
+        p.join((await appDataDirectory()).path, 'lumen.db');
     final db = await openDatabase(
       path,
       version: 7,
@@ -345,7 +345,7 @@ class AppDatabase {
     await db.execute('DROP TABLE IF EXISTS epg');
   }
 
-  /// v6: offline downloads (macOS / iOS).
+  /// v6: offline downloads (macOS / iOS / Windows).
   ///
   /// `key` is the SAME portable identity the progress tables use —
   /// `movie:<tk>` for films, `<tk>|s{n}e{n}` for episodes — so "is this

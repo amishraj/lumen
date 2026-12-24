@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import '../data/db/sync_origin.dart';
 import '../data/models/models.dart';
 import '../data/repositories/library_repository.dart';
+import '../platform/app_storage.dart';
 import 'providers.dart';
 
 /// Small credential vault so a reinstall on the same device restores the
@@ -66,7 +67,11 @@ class CredentialVault {
   ];
 
   Future<File> _primaryFile() async {
-    final dir = await getApplicationDocumentsDirectory();
+    // On Windows "documents" is the user's real Documents folder: visible, and
+    // often synced to OneDrive. Credentials belong with the app's own data.
+    final dir = Platform.isWindows
+        ? await appDataDirectory()
+        : await getApplicationDocumentsDirectory();
     return File('${dir.path}/$_fileName');
   }
 
