@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 /// Marketing/version string for the 1.1 line. Keep in sync with pubspec.yaml.
-const kLumenVersion = '2.3.1';
+const kLumenVersion = '2.4.0';
 
 /// Aurora — the Lumen 1.1 design language.
 ///
