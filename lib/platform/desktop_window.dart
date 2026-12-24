@@ -38,9 +38,13 @@ class DesktopWindow {
 
   static Future<void> setFullscreen(bool on) async {
     if (!canFullscreen || fullscreen.value == on) return;
+    // Set before the round trip: the window resizes ahead of the reply, and a
+    // second toggle in that gap must see the state it is toggling from.
+    fullscreen.value = on;
     try {
       await _channel.invokeMethod<void>('setFullscreen', on);
-      fullscreen.value = on;
-    } catch (_) {/* stay windowed */}
+    } catch (_) {
+      fullscreen.value = !on;
+    }
   }
 }
