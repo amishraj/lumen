@@ -98,7 +98,7 @@ jobs:
 
   macos:
     name: macOS (.app zip)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     needs: check
     steps:
       - uses: actions/checkout@v4
@@ -159,7 +159,7 @@ jobs:
 
   ios:
     name: iOS (unsigned IPA for sideloading)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     needs: check
     steps:
       - uses: actions/checkout@v4
