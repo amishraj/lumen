@@ -32,7 +32,6 @@ void main() {
   setUpAll(() async {
     await initWindows();
     MediaKit.ensureInitialized();
-    DesktopWindow.install();
 
     final clip = await File('$_fixtures/clip.mp4').readAsBytes();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -104,6 +103,9 @@ void main() {
 
   testWidgets('download, then play it in the real player, full screen',
       (tester) async {
+    // Here, not in setUpAll: the test binding drops keyboard handlers between
+    // tests.
+    DesktopWindow.install();
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final manager = container.read(downloadManagerProvider.notifier);
