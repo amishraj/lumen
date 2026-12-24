@@ -14,6 +14,11 @@ $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
 if (-not $crt) { throw 'Visual C++ runtime not found' }
 Copy-Item "$($crt.FullName)\*.dll" $release
 
+# media_kit's ANGLE bundle includes a zlib.dll built against the *debug* C
+# runtime, which only exists on developer machines. Nothing imports it (the
+# check below would say so), so it stays out of the installer.
+Remove-Item "$release\zlib.dll" -ErrorAction SilentlyContinue
+
 # Prove nothing still relies on a runtime DLL we did not ship. The build
 # machine has them all in System32, so simply launching would not notice.
 $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
@@ -21,7 +26,7 @@ $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" |
 $missing = Get-ChildItem $release -Recurse -Include *.exe, *.dll | ForEach-Object {
   $file = $_.Name
   & $dumpbin.FullName /nologo /dependents $_.FullName |
-    Select-String '^\s+((msvcp|vcruntime|concrt|vcomp|mfc)\S*\.dll)\s*$' |
+    Select-String '^\s+((msvcp|vcruntime|ucrtbased|concrt|vcomp|mfc|zlib)\S*\.dll)\s*$' |
     ForEach-Object { $_.Matches[0].Groups[1].Value } |
     Where-Object { -not (Test-Path "$release\$_") } |
     ForEach-Object { "$file needs $_" }
