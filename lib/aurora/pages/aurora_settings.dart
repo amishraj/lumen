@@ -34,6 +34,7 @@ class AuroraSettingsPage extends ConsumerWidget {
     final playlists = ref.watch(playlistsProvider);
     final active = ref.watch(activePlaylistProvider);
     final health = ref.watch(serviceHealthProvider).valueOrNull;
+    final signedIn = ref.watch(lumenSignedInProvider).valueOrNull ?? false;
 
     return AuroraNavScrollView(
       builder: (scroll) => AuroraRowScope(
@@ -96,53 +97,57 @@ class AuroraSettingsPage extends ConsumerWidget {
                 onTap: () => Navigator.of(context).push(
                     MaterialPageRoute(builder: (_) => const TraktScreen())),
               ),
-              AuroraListRow(
-                icon: Icons.movie_filter_rounded,
-                iconColor: const Color(0xFF01B4E4),
-                title: 'Metadata (TMDB)',
-                subtitle: _healthLine(health, 'TMDB',
-                    'Backdrops, synopses, trending & genre rows'),
-                onTap: () => _editKey(
-                  context,
-                  ref,
-                  title: 'TMDB API key',
-                  help:
-                      'Free key from themoviedb.org/settings/api — enables richer art, '
-                      'overviews, cast and the Trending/Popular/genre rows. '
-                      'A v3 key or v4 read token both work.',
-                  read: () async =>
-                      (await ref.read(tmdbServiceProvider.future)).key(),
-                  save: (v) async {
-                    final svc = await ref.read(tmdbServiceProvider.future);
-                    await svc.saveKey(v);
-                    ref.read(tmdbKeyRevProvider.notifier).state++;
-                    ref.invalidate(tmdbEnabledProvider);
-                    ref.invalidate(serviceHealthProvider);
-                  },
+              // Signed in, the server supplies artwork and ratings; keys are only
+              // for running without an account.
+              if (!signedIn) ...[
+                AuroraListRow(
+                  icon: Icons.movie_filter_rounded,
+                  iconColor: const Color(0xFF01B4E4),
+                  title: 'Metadata (TMDB)',
+                  subtitle: _healthLine(health, 'TMDB',
+                      'Backdrops, synopses, trending & genre rows'),
+                  onTap: () => _editKey(
+                    context,
+                    ref,
+                    title: 'TMDB API key',
+                    help:
+                        'Free key from themoviedb.org/settings/api — enables richer art, '
+                        'overviews, cast and the Trending/Popular/genre rows. '
+                        'A v3 key or v4 read token both work.',
+                    read: () async =>
+                        (await ref.read(tmdbServiceProvider.future)).key(),
+                    save: (v) async {
+                      final svc = await ref.read(tmdbServiceProvider.future);
+                      await svc.saveKey(v);
+                      ref.read(tmdbKeyRevProvider.notifier).state++;
+                      ref.invalidate(tmdbEnabledProvider);
+                      ref.invalidate(serviceHealthProvider);
+                    },
+                  ),
                 ),
-              ),
-              AuroraListRow(
-                icon: Icons.star_rounded,
-                iconColor: const Color(0xFFF5C518),
-                title: 'Ratings (OMDb)',
-                subtitle: _healthLine(health, 'OMDb (ratings)',
-                    'IMDb, Rotten Tomatoes & Metacritic scores'),
-                onTap: () => _editKey(
-                  context,
-                  ref,
-                  title: 'OMDb API key',
-                  help:
-                      'Free key from omdbapi.com/apikey.aspx — enables IMDb, Rotten '
-                      'Tomatoes and Metacritic ratings.',
-                  read: () async =>
-                      (await ref.read(omdbServiceProvider.future)).key(),
-                  save: (v) async {
-                    final svc = await ref.read(omdbServiceProvider.future);
-                    await svc.saveKey(v);
-                    ref.invalidate(serviceHealthProvider);
-                  },
+                AuroraListRow(
+                  icon: Icons.star_rounded,
+                  iconColor: const Color(0xFFF5C518),
+                  title: 'Ratings (OMDb)',
+                  subtitle: _healthLine(health, 'OMDb (ratings)',
+                      'IMDb, Rotten Tomatoes & Metacritic scores'),
+                  onTap: () => _editKey(
+                    context,
+                    ref,
+                    title: 'OMDb API key',
+                    help:
+                        'Free key from omdbapi.com/apikey.aspx — enables IMDb, Rotten '
+                        'Tomatoes and Metacritic ratings.',
+                    read: () async =>
+                        (await ref.read(omdbServiceProvider.future)).key(),
+                    save: (v) async {
+                      final svc = await ref.read(omdbServiceProvider.future);
+                      await svc.saveKey(v);
+                      ref.invalidate(serviceHealthProvider);
+                    },
+                  ),
                 ),
-              ),
+              ],
               Consumer(builder: (context, ref, _) {
                 final on = ref.watch(rdEnabledProvider).valueOrNull ?? false;
                 return AuroraListRow(

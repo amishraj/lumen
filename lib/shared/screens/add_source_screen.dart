@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/models.dart';
+import '../../data/sources/realdebrid_service.dart';
 import '../../state/credential_vault.dart';
 import '../../state/providers.dart';
 import '../lumen_theme.dart';
@@ -15,7 +16,13 @@ import 'setup_accounts_screen.dart';
 /// Add an M3U playlist or Xtream Codes account, then run the first sync with
 /// live progress. This is the only "heavy" moment — everything after is instant.
 class AddSourceScreen extends ConsumerStatefulWidget {
-  const AddSourceScreen({super.key});
+  const AddSourceScreen({super.key, this.firstRun = false});
+
+  /// Opened from onboarding: lead with the "how will you watch?" chooser, so a
+  /// Real-Debrid-only setup is possible. This must be said explicitly — it used
+  /// to be inferred from there being no route to pop, which stopped being true
+  /// once onboarding started pushing this screen, and hid Real-Debrid entirely.
+  final bool firstRun;
 
   @override
   ConsumerState<AddSourceScreen> createState() => _AddSourceScreenState();
@@ -40,7 +47,7 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
   bool _busy = false;
 
   /// First-run journey: null = show the "how will you watch?" chooser,
-  /// false = IPTV only, true = IPTV + Real-Debrid. When this screen is pushed
+  /// false = IPTV only, true = IPTV + Real-Debrid. When this screen is opened
   /// from Settings the chooser is skipped entirely.
   bool? _withDebrid;
 
@@ -48,7 +55,11 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
   /// A placeholder source row is created so the rest of the app has an id to
   /// key on; live/IPTV surfaces simply stay empty until a source is added.
   bool _debridOnly = false;
-  bool _rdConnected = false;
+  bool _rdLinked = false;
+
+  /// Also true when it was linked elsewhere (the optional accounts step).
+  bool get _rdConnected =>
+      _rdLinked || (ref.watch(rdEnabledProvider).valueOrNull ?? false);
 
   @override
   void dispose() {
@@ -125,12 +136,17 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
     });
     try {
       final repo = await ref.read(repositoryProvider.future);
-      final saved = await repo.addPlaylist(Playlist(
-        name: 'Real-Debrid',
-        kind: SourceKind.m3u,
-        url: kDebridSentinelUrl,
-        createdAt: DateTime.now().millisecondsSinceEpoch,
-      ));
+      // A background sync may already have derived the placeholder from the
+      // token that was just saved — reuse it rather than adding a second.
+      final existing = (await repo.playlists()).where(isDebridSentinel);
+      final saved = existing.isNotEmpty
+          ? existing.first
+          : await repo.addPlaylist(Playlist(
+              name: 'Real-Debrid',
+              kind: SourceKind.m3u,
+              url: kDebridSentinelUrl,
+              createdAt: DateTime.now().millisecondsSinceEpoch,
+            ));
       ref.read(activePlaylistProvider.notifier).state =
           (await repo.playlists()).firstWhere((e) => e.id == saved.id);
       ref.invalidate(playlistsProvider);
@@ -158,7 +174,7 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
           borderRadius: 14,
           onActivate: () async {
             final ok = await showRdConnectSheet(context, ref);
-            if (ok && mounted) setState(() => _rdConnected = true);
+            if (ok && mounted) setState(() => _rdLinked = true);
           },
           builder: (context, focused) => Container(
             height: 52,
@@ -193,8 +209,7 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
         const SizedBox(height: 16),
         const _Hint(
             'Movies & shows stream on demand from Real-Debrid — no playlist '
-            'needed. Add a free TMDB key in Settings for rich artwork and '
-            'browse rows, and an IPTV source any time for live TV.'),
+            'needed. Add an IPTV source any time for live TV.'),
       ],
     );
   }
@@ -298,10 +313,11 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
   @override
   Widget build(BuildContext context) {
     final pushed = Navigator.of(context).canPop();
+    final firstRun = widget.firstRun;
     // First-run: Back from the M3U/Xtream form returns to the "Welcome to
-    // Lumen" chooser instead of leaving the app. (When pushed from Settings,
-    // Back pops normally.)
-    final interceptBack = !pushed && _withDebrid != null;
+    // Lumen" chooser instead of leaving setup. (From Settings, Back pops
+    // normally.)
+    final interceptBack = firstRun && _withDebrid != null;
     return PopScope(
       canPop: !interceptBack,
       onPopInvokedWithResult: (didPop, _) {
@@ -312,11 +328,11 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
           _status = null;
         });
       },
-      child: _buildScaffold(context, pushed),
+      child: _buildScaffold(context, pushed, firstRun),
     );
   }
 
-  Widget _buildScaffold(BuildContext context, bool pushed) {
+  Widget _buildScaffold(BuildContext context, bool pushed, bool firstRun) {
     return Scaffold(
       body: DecoratedBox(
         decoration: const BoxDecoration(gradient: LumenTheme.heroGradient),
@@ -354,13 +370,13 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
                           color: LumenTheme.accent, size: 34),
                     ),
                     const SizedBox(height: 16),
-                    Text(pushed ? 'Add a source' : 'Welcome to Lumen',
+                    Text(!firstRun ? 'Add a source' : 'Welcome to Lumen',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                             fontSize: 26, fontWeight: FontWeight.w900)),
                     const SizedBox(height: 6),
                     Text(
-                      pushed || (_withDebrid != null && !_debridOnly)
+                      !firstRun || (_withDebrid != null && !_debridOnly)
                           ? 'Connect your IPTV provider to start watching. '
                               'Your playlist stays private on your device.'
                           : 'Stream via Real-Debrid, your IPTV provider, or '
@@ -373,9 +389,9 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
                     ),
                     const SizedBox(height: 22),
                     // First run: choose the watching mode before the form.
-                    if (!pushed && _withDebrid == null)
+                    if (firstRun && _withDebrid == null)
                       _modeChooser()
-                    else if (!pushed && _debridOnly)
+                    else if (firstRun && _debridOnly)
                       _debridOnlyPane()
                     else ...[
                       // Segmented source-type switch.
@@ -416,7 +432,7 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
                           onActivate: () async {
                             final ok = await showRdConnectSheet(context, ref);
                             if (ok && mounted) {
-                              setState(() => _rdConnected = true);
+                              setState(() => _rdLinked = true);
                             }
                           },
                           builder: (context, focused) => Container(
@@ -491,10 +507,10 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
                       ),
                       const SizedBox(height: 12),
                     ],
-                    // Optional start-time step: connect Trakt / Real-Debrid and
-                    // add a TMDB key before ever reaching home. Onboarding only
+                    // Optional start-time step: connect Trakt / Real-Debrid
+                    // before ever reaching home. Onboarding only
                     // (in Settings these live as their own rows).
-                    if (!pushed && (_debridOnly || _withDebrid != null)) ...[
+                    if (firstRun && (_debridOnly || _withDebrid != null)) ...[
                       FocusableItem(
                         borderRadius: 14,
                         onActivate: () => Navigator.of(context).push(
@@ -517,7 +533,7 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
                                 size: 20, color: Color(0xFF9AA0B0)),
                             SizedBox(width: 12),
                             Expanded(
-                              child: Text('Connect Trakt & add keys (optional)',
+                              child: Text('Connect other accounts (optional)',
                                   style: TextStyle(fontSize: 14.5)),
                             ),
                             Icon(Icons.chevron_right,
@@ -527,7 +543,7 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
                       ),
                       const SizedBox(height: 12),
                     ],
-                    if (!pushed && _debridOnly)
+                    if (firstRun && _debridOnly)
                       SizedBox(
                         height: 52,
                         child: FilledButton(
@@ -540,7 +556,7 @@ class _AddSourceScreenState extends ConsumerState<AddSourceScreen>
                                   : 'Connect Real-Debrid first')),
                         ),
                       )
-                    else if (pushed || _withDebrid != null)
+                    else if (!firstRun || _withDebrid != null)
                       SizedBox(
                         height: 52,
                         child: FilledButton(
