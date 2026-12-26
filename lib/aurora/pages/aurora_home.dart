@@ -689,8 +689,8 @@ class _EmptyHome extends StatelessWidget {
                     fontWeight: FontWeight.w800)),
             const SizedBox(height: 10),
             const Text(
-              'Add a source, or connect Real-Debrid, Trakt and TMDB to fill '
-              'your home.',
+              'Add a source, or connect Real-Debrid or Trakt to fill your '
+              'home.',
               textAlign: TextAlign.center,
               style:
                   TextStyle(color: Aurora.textDim, fontSize: 14, height: 1.4),

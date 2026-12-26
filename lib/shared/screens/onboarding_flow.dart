@@ -134,7 +134,7 @@ class _OnboardingFlowState extends ConsumerState<OnboardingFlow> {
                           label: const Text('Add a source'),
                           onPressed: () => Navigator.of(context).push(
                               MaterialPageRoute(
-                                  builder: (_) => const AddSourceScreen())),
+                                  builder: (_) => const AddSourceScreen(firstRun: true))),
                         ),
                       ),
                       const SizedBox(height: 12),
@@ -164,7 +164,7 @@ class _OnboardingFlowState extends ConsumerState<OnboardingFlow> {
                           label: const Text('Set up manually'),
                           onPressed: () => Navigator.of(context).push(
                               MaterialPageRoute(
-                                  builder: (_) => const AddSourceScreen())),
+                                  builder: (_) => const AddSourceScreen(firstRun: true))),
                         ),
                       ),
                     ],
