@@ -1,4 +1,8 @@
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart' show precisionErrorTolerance;
 import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/widgets.dart';
 
 /// A [ScrollController] whose mouse-wheel scrolling glides instead of jumping.
@@ -16,22 +20,23 @@ import 'package:flutter/widgets.dart';
 /// *first* registrant — always the Scrollable itself. The one place left is the
 /// position that Scrollable ends up calling, which is what this replaces.
 ///
-/// Successive notches accumulate into a single moving target rather than
-/// restarting the animation, so spinning the wheel fast scrolls further and
-/// still lands in one continuous motion.
+/// Successive notches move the target of the glide already in flight; they never
+/// start a new one. That distinction is the whole feel of a mouse wheel. An
+/// animation's first tick has zero elapsed time, so restarting it on every
+/// notch froze the page for one frame per notch — and a fast wheel, which
+/// sends an event every frame, froze it completely until the hand stopped.
 class SmoothScrollController extends ScrollController {
   SmoothScrollController({
     super.initialScrollOffset,
     super.keepScrollOffset,
     super.debugLabel,
     this.duration = const Duration(milliseconds: 180),
-    this.curve = Curves.easeOutCubic,
   });
 
-  /// How long one wheel notch takes to settle. Short enough that the content
-  /// keeps up with the hand; long enough to read as motion rather than a cut.
+  /// How long one wheel notch takes to (all but) settle. Short enough that the
+  /// content keeps up with the hand; long enough to read as motion rather than
+  /// a cut.
   final Duration duration;
-  final Curve curve;
 
   @override
   ScrollPosition createScrollPosition(
@@ -45,7 +50,6 @@ class SmoothScrollController extends ScrollController {
         oldPosition: oldPosition,
         debugLabel: debugLabel,
         wheelDuration: duration,
-        wheelCurve: curve,
       );
 }
 
@@ -56,50 +60,110 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
     super.oldPosition,
     super.debugLabel,
     required this.wheelDuration,
-    required this.wheelCurve,
   });
 
   final Duration wheelDuration;
-  final Curve wheelCurve;
-
-  /// Where the in-flight wheel animation is heading, or null when no wheel
-  /// animation is running. Kept so a second notch extends the same glide
-  /// instead of re-aiming from wherever the first one happens to have reached.
-  double? _wheelTarget;
 
   @override
   void pointerScroll(double delta) {
     if (delta == 0.0) {
       // A zero delta is the inertia-cancel signal: stop where we are.
-      _wheelTarget = null;
       super.pointerScroll(delta);
       return;
     }
 
-    final target = ((_wheelTarget ?? pixels) + delta)
+    final current = activity;
+    final glide = current is _WheelGlideActivity ? current : null;
+    final target = ((glide?.target ?? pixels) + delta)
         .clamp(minScrollExtent, maxScrollExtent);
-    if (target == pixels && _wheelTarget == null) return;
+    if (target == pixels && glide == null) return;
 
-    _wheelTarget = target;
+    if (glide != null) {
+      glide.target = target;
+    } else {
+      beginActivity(_WheelGlideActivity(
+        this,
+        target: target,
+        settle: wheelDuration,
+        vsync: context.vsync,
+      ));
+    }
     updateUserScrollDirection(
         delta > 0.0 ? ScrollDirection.reverse : ScrollDirection.forward);
-    animateTo(target, duration: wheelDuration, curve: wheelCurve).whenComplete(() {
-      // Only clear if nothing newer has re-aimed it — otherwise a fast spin
-      // would drop its accumulated target halfway through.
-      if (_wheelTarget == target) _wheelTarget = null;
-    });
+  }
+}
+
+/// Eases the viewport toward a [target] that may move while it is running.
+///
+/// Each frame closes a fixed fraction of the remaining distance for the time
+/// that really elapsed, so the motion is the same at 60, 144 or 240 Hz and a
+/// dropped frame is made up for rather than stretching the glide.
+class _WheelGlideActivity extends ScrollActivity {
+  _WheelGlideActivity(
+    _SmoothScrollPosition super.position, {
+    required this.target,
+    required Duration settle,
+    required TickerProvider vsync,
+  })  : // e^-4 ≈ 2% of the distance left after [settle].
+        _tau = settle.inMicroseconds / 4 {
+    _ticker = vsync.createTicker(_tick)..start();
+  }
+
+  double target;
+
+  /// Read through [delegate], never captured: a window resize or display change
+  /// mid-glide hands this activity to a new position object.
+  _SmoothScrollPosition get _position => delegate as _SmoothScrollPosition;
+
+  final double _tau;
+  late final Ticker _ticker;
+  Duration _last = Duration.zero;
+  double _velocity = 0;
+
+  void _tick(Duration elapsed) {
+    final dt = (elapsed - _last).inMicroseconds;
+    _last = elapsed;
+    if (dt <= 0) return;
+
+    final from = _position.pixels;
+    // The extent can shrink under a running glide (a filter, a row removed).
+    final to = target.clamp(
+        _position.minScrollExtent, _position.maxScrollExtent);
+    var next = to + (from - to) * math.exp(-dt / _tau);
+    final arrived = (to - next).abs() < 0.5;
+    if (arrived) next = to;
+    _velocity = (next - from) / dt * Duration.microsecondsPerSecond;
+
+    final overscroll = delegate.setPixels(next);
+    if (arrived || overscroll.abs() > precisionErrorTolerance) {
+      delegate.goBallistic(0);
+    }
   }
 
   @override
-  void goIdle() {
-    _wheelTarget = null;
-    super.goIdle();
+  void dispatchOverscrollNotification(
+      ScrollMetrics metrics, BuildContext context, double overscroll) {
+    OverscrollNotification(
+      metrics: metrics,
+      context: context,
+      overscroll: overscroll,
+      velocity: velocity,
+    ).dispatch(context);
   }
 
   @override
-  void jumpTo(double value) {
-    _wheelTarget = null;
-    super.jumpTo(value);
+  bool get shouldIgnorePointer => true;
+
+  @override
+  bool get isScrolling => true;
+
+  @override
+  double get velocity => _velocity;
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
   }
 }
 

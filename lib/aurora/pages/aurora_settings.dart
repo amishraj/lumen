@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -15,6 +18,7 @@ import '../../shared/widgets/tv_text_field.dart';
 import '../aurora_focus.dart';
 import '../../main.dart' show bootFirstFrameMs;
 import '../../state/downloads.dart';
+import '../../state/frame_stats.dart';
 import '../aurora_theme.dart';
 import '../screens/aurora_account.dart';
 import '../screens/aurora_downloads.dart';
@@ -215,6 +219,8 @@ class AuroraSettingsPage extends ConsumerWidget {
                 trailing: const SizedBox.shrink(),
                 onTap: () {},
               ),
+              if (Platform.isWindows || Platform.isMacOS)
+                const _SmoothnessRow(),
             ],
           ),
         ),
@@ -456,6 +462,50 @@ class _SourceRow extends ConsumerWidget {
   }
 }
 
+
+/// Desktop diagnostics: how smoothly the app has been drawing on *this* PC.
+///
+/// First click starts a fresh measurement; browse or play something, come back
+/// and click again to read it.
+class _SmoothnessRow extends StatefulWidget {
+  const _SmoothnessRow();
+
+  @override
+  State<_SmoothnessRow> createState() => _SmoothnessRowState();
+}
+
+class _SmoothnessRowState extends State<_SmoothnessRow> {
+  bool _measuring = false;
+  String _text = 'Click, scroll around for ten seconds, then click here again';
+
+  void _toggle() {
+    final hz = View.of(context).display.refreshRate;
+    final stats = FrameStats.instance;
+    final result = _measuring ? stats.summary(hz) : null;
+    setState(() {
+      _measuring = !_measuring;
+      if (_measuring) {
+        stats.reset();
+        _text = 'Measuring… go and scroll, then click here again';
+      } else if (result != null) {
+        _text = '${result.latePercent.toStringAsFixed(1)}% late frames at '
+            '${hz.round()} Hz  ·  '
+            'build ${result.buildP95Ms.toStringAsFixed(1)}ms  ·  '
+            'draw ${result.rasterP95Ms.toStringAsFixed(1)}ms  ·  '
+            '${ImageFilter.isShaderFilterSupported ? 'Impeller' : 'Skia'}';
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => AuroraListRow(
+        icon: Icons.speed_rounded,
+        iconColor: _measuring ? Aurora.accent : null,
+        title: 'Smoothness',
+        subtitle: _text,
+        onTap: _toggle,
+      );
+}
 
 /// Settings row for the Lumen account — sign in to sync, or account status.
 class _AccountRow extends ConsumerWidget {

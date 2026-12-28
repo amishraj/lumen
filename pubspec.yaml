@@ -33,6 +33,8 @@ dependencies:
   # Directly referenced to configure a large, long-lived artwork cache so
   # covers persist across launches instead of re-downloading every time.
   flutter_cache_manager: ^3.4.1
+  # The file type that cache's storage interface is written in
+  file: ^7.0.0
 
   # Misc UI
 

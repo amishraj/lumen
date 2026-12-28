@@ -113,14 +113,16 @@ class TmdbService {
     String path, {
     Map<String, dynamic> query = const {},
     Duration? ttl,
+    bool orStale = true,
   }) async {
-    final k = await key();
-    if (k == null || k.isEmpty) return null;
+    if (!await enabled) return null;
 
     final cached = await _repo.getSetting(cacheKey);
+    dynamic stale;
     if (cached != null && cached.isNotEmpty) {
       try {
         final wrap = jsonDecode(cached) as Map<String, dynamic>;
+        stale = wrap['v'];
         final at = wrap['at'] as int? ?? 0;
         final fresh = ttl == null ||
             DateTime.now().millisecondsSinceEpoch - at < ttl.inMilliseconds;
@@ -149,7 +151,8 @@ class TmdbService {
         return data;
       }
     } catch (_) {/* network hiccup — don't cache */}
-    return null;
+    // Yesterday's list beats an empty row.
+    return orStale ? stale : null;
   }
 
   List<TmdbItem> _parseResults(dynamic data, {bool? forceShow}) {
@@ -270,8 +273,7 @@ class TmdbService {
   /// current-year film outranks a decades-old namesake without the user
   /// typing a year. Interleaved movie/show, artwork-only, session-cached.
   Future<List<TmdbItem>> searchTitles(String query, {int limit = 40}) async {
-    final k = await key();
-    if (k == null || k.isEmpty) return [];
+    if (!await enabled) return [];
     final q = query.trim();
     if (q.length < 2) return [];
     final ql = q.toLowerCase();
@@ -386,23 +388,105 @@ class TmdbService {
   }
 
   /// Full detail for a title (overview, genres, runtime, cast, art). Cached
-  /// permanently per title so each is fetched at most once.
+  /// permanently per title so each is fetched at most once; [refreshShow] is
+  /// what keeps a running show's seasons current.
   Future<TmdbInfo?> lookup(String rawTitle, {bool isShow = false}) async {
-    final k = await key();
-    if (k == null || k.isEmpty) return null;
+    if (!await enabled) return null;
     final (title, year) = _clean(rawTitle);
     if (title.isEmpty) return null;
 
     final type = isShow ? 'tv' : 'movie';
-    final cacheKey = 'tmdb:detail:$type:${title.toLowerCase()}|${year ?? ''}';
+    final cacheKey = _detailKey(type, title, year);
     final cached = await _repo.getSetting(cacheKey);
     if (cached != null) {
-      if (cached == '0') return null; // cached miss
       try {
-        return TmdbInfo.fromJson(
-            jsonDecode(cached) as Map<String, dynamic>, isShow);
+        final d = jsonDecode(cached);
+        // A bare `0` (builds up to 2.4.0) was also written when TMDB merely
+        // refused the request, so it is asked again once.
+        if (d is Map<String, dynamic>) {
+          final missedAt = d['miss'] as int?;
+          if (missedAt == null) return TmdbInfo.fromJson(d, isShow);
+          final age = DateTime.now().millisecondsSinceEpoch - missedAt;
+          if (age < _missTtl.inMilliseconds) return null;
+        }
       } catch (_) {/* refetch */}
     }
+
+    // A card and the title page can want the same record at the same moment.
+    return _lookups[cacheKey] ??=
+        _fetchDetail(cacheKey, type, title, year, isShow)
+            // Block body: returning the removed future would await itself.
+            .whenComplete(() {
+      _lookups.remove(cacheKey);
+    });
+  }
+
+  static String _detailKey(String type, String title, int? year) =>
+      'tmdb:detail:$type:${title.toLowerCase()}|${year ?? ''}';
+
+  /// Refetch a show's saved detail when it is old enough to be missing
+  /// something: 12 hours while the show is running, a week once it has ended.
+  /// True when a season was added or grew, i.e. the episode list on screen is
+  /// out of date. Never throws; on failure the saved copy stands.
+  Future<bool> refreshShow(String rawTitle) async {
+    try {
+      if (!await enabled) return false;
+      final (title, year) = _clean(rawTitle);
+      final cacheKey = _detailKey('tv', title, year);
+      final raw = await _repo.getSetting(cacheKey);
+      final old = raw == null ? null : jsonDecode(raw);
+      if (old is! Map || old['id'] == null) return false; // lookup's job
+
+      final ended = old['status'] == 'Ended' || old['status'] == 'Canceled';
+      final ttl =
+          ended ? const Duration(days: 7) : const Duration(hours: 12);
+      // Records saved up to 2.4.0 carry no stamp: old by definition.
+      final age = DateTime.now().millisecondsSinceEpoch -
+          ((old['_at'] as int?) ?? 0);
+      if (age < ttl.inMilliseconds) return false;
+
+      final (q, opts) = await _auth();
+      final res = await _dio.get('$_api/tv/${old['id']}',
+          queryParameters: {...q, 'append_to_response': 'credits,external_ids'},
+          options: opts);
+      final d = res.data is String ? jsonDecode(res.data) : res.data;
+      if (res.statusCode != 200 || d is! Map || d['id'] == null) return false;
+
+      final before = _episodeCounts(old), after = _episodeCounts(d);
+      final changed = [
+        for (final e in after.entries)
+          if (before[e.key] != e.value) e.key,
+      ];
+      // A saved list for a season that has since grown is short by definition.
+      for (final s in changed) {
+        await _repo.setSetting('tmdb:season:${d['id']}:$s', null);
+      }
+      await _saveDetail(cacheKey, d);
+      return changed.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Map<int, int> _episodeCounts(Map d) => {
+        for (final s in (d['seasons'] as List? ?? const []))
+          if (s is Map && s['season_number'] is num)
+            (s['season_number'] as num).toInt():
+                (s['episode_count'] as num?)?.toInt() ?? 0,
+      };
+
+  Future<void> _saveDetail(String cacheKey, Map d) => _repo.setSetting(cacheKey,
+      jsonEncode({...d, '_at': DateTime.now().millisecondsSinceEpoch}));
+
+  /// How long "TMDB doesn't know this title" is believed. New shows get added.
+  static const _missTtl = Duration(days: 7);
+
+  final _lookups = <String, Future<TmdbInfo?>>{};
+
+  Future<TmdbInfo?> _fetchDetail(String cacheKey, String type, String title,
+      int? year, bool isShow) async {
+    Future<void> rememberMiss() => _repo.setSetting(cacheKey,
+        jsonEncode({'miss': DateTime.now().millisecondsSinceEpoch}));
 
     try {
       final (q, opts) = await _auth();
@@ -415,6 +499,9 @@ class TmdbService {
                 (isShow ? 'first_air_date_year' : 'year'): '$year',
             },
             options: opts);
+        // Rate-limited or unauthorised is not "no such title": throw, so the
+        // catch below leaves it uncached and the next visit asks again.
+        if (res.statusCode != 200) throw StateError('HTTP ${res.statusCode}');
         final sd = res.data is String ? jsonDecode(res.data) : res.data;
         final r = sd is Map ? sd['results'] : null;
         return r is List ? r : null;
@@ -428,7 +515,7 @@ class TmdbService {
         results = await runSearch(withYear: false);
       }
       if (results == null || results.isEmpty) {
-        await _repo.setSetting(cacheKey, '0');
+        await rememberMiss();
         return null;
       }
       final id = (results.first as Map)['id'];
@@ -438,12 +525,26 @@ class TmdbService {
           options: opts);
       final dd = det.data is String ? jsonDecode(det.data) : det.data;
       if (dd is Map && dd['id'] != null) {
-        await _repo.setSetting(cacheKey, jsonEncode(dd));
+        await _saveDetail(cacheKey, dd);
         return TmdbInfo.fromJson(Map<String, dynamic>.from(dd), isShow);
       }
-      await _repo.setSetting(cacheKey, '0');
+      if (det.statusCode == 404) await rememberMiss();
     } catch (_) {/* network hiccup — don't cache */}
     return null;
+  }
+
+  /// Where a show stands: what aired last, what airs next, whether it is over.
+  ///
+  /// Separate from [lookup], which is cached forever and so can never notice a
+  /// new episode. Null means "couldn't find out", never "nothing upcoming".
+  Future<ShowAirStatus?> airStatus(String showTitle) async {
+    final id = (await lookup(showTitle, isShow: true))?.tmdbId;
+    if (id == null) return null;
+    final data = await _cachedGet('tmdb:air:$id', '/tv/$id',
+        ttl: const Duration(hours: 12), orStale: false);
+    return data is Map
+        ? ShowAirStatus.fromJson(Map<String, dynamic>.from(data))
+        : null;
   }
 
   /// Per-episode metadata for one season of a show: canonical episode names,
@@ -452,9 +553,17 @@ class TmdbService {
   Future<List<TmdbEpisode>> seasonEpisodes(String showTitle, int season) async {
     final info = await lookup(showTitle, isShow: true);
     if (info?.tmdbId == null) return [];
-    final data = await _cachedGet('tmdb:season:${info!.tmdbId}:$season',
-        '/tv/${info.tmdbId}/season/$season',
-        ttl: const Duration(days: 7));
+    return seasonEpisodesById(info!.tmdbId!, season);
+  }
+
+  /// [seasonEpisodes] when the show is already resolved. [maxAge] is how old a
+  /// cached copy may be: names and stills keep for a week, but a schedule that
+  /// is still being announced does not.
+  Future<List<TmdbEpisode>> seasonEpisodesById(int tmdbId, int season,
+      {Duration maxAge = const Duration(days: 7)}) async {
+    final data = await _cachedGet(
+        'tmdb:season:$tmdbId:$season', '/tv/$tmdbId/season/$season',
+        ttl: maxAge);
     final list = data is Map ? data['episodes'] : null;
     final out = <TmdbEpisode>[];
     if (list is List) {
@@ -469,6 +578,7 @@ class TmdbService {
                   : null,
           still: posterUrl(e['still_path'] as String?, size: 'w300'),
           rating: (e['vote_average'] as num?)?.toDouble(),
+          airDate: e['air_date'] as String?,
         ));
       }
     }
@@ -525,13 +635,82 @@ class TmdbEpisode {
   final String? overview;
   final String? still;
   final double? rating;
+
+  /// `YYYY-MM-DD`, a calendar day with no zone. Null until announced.
+  final String? airDate;
   const TmdbEpisode({
     required this.number,
     required this.name,
     this.overview,
     this.still,
     this.rating,
+    this.airDate,
   });
+}
+
+/// One scheduled or aired episode. [airDate] is TMDB's plain `YYYY-MM-DD`: it
+/// carries no time or zone, so parsing it as an instant shifts the day.
+typedef AiringEpisode = ({
+  int season,
+  int episode,
+  String name,
+  String? airDate,
+});
+
+/// A show's broadcast state, from [TmdbService.airStatus].
+class ShowAirStatus {
+  final int tmdbId;
+  final String title;
+
+  /// TMDB's own wording: "Returning Series", "Ended", "Canceled", …
+  final String status;
+  final AiringEpisode? last;
+  final AiringEpisode? next;
+  final String? poster;
+  final String? backdrop;
+  final List<Map<String, dynamic>> seasons;
+
+  const ShowAirStatus({
+    required this.tmdbId,
+    this.title = '',
+    this.status = '',
+    this.last,
+    this.next,
+    this.poster,
+    this.backdrop,
+    this.seasons = const [],
+  });
+
+  bool get ended => status == 'Ended' || status == 'Canceled';
+
+  factory ShowAirStatus.fromJson(Map<String, dynamic> d) {
+    AiringEpisode? episode(Object? e) {
+      if (e is! Map || e['season_number'] is! num || e['episode_number'] is! num) {
+        return null;
+      }
+      final date = '${e['air_date'] ?? ''}';
+      return (
+        season: (e['season_number'] as num).toInt(),
+        episode: (e['episode_number'] as num).toInt(),
+        name: '${e['name'] ?? ''}',
+        airDate: date.isEmpty ? null : date,
+      );
+    }
+
+    return ShowAirStatus(
+      tmdbId: (d['id'] as num?)?.toInt() ?? 0,
+      title: '${d['name'] ?? ''}',
+      status: '${d['status'] ?? ''}',
+      last: episode(d['last_episode_to_air']),
+      next: episode(d['next_episode_to_air']),
+      poster: TmdbService.posterUrl(d['poster_path'] as String?),
+      backdrop: TmdbService.backdropUrl(d['backdrop_path'] as String?),
+      seasons: [
+        for (final s in d['seasons'] is List ? d['seasons'] as List : const [])
+          if (s is Map) Map<String, dynamic>.from(s),
+      ],
+    );
+  }
 }
 
 class TmdbGenre {

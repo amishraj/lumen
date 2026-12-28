@@ -12,7 +12,9 @@ import 'package:screen_brightness/screen_brightness.dart';
 import '../../data/models/models.dart';
 import '../../data/sources/opensubtitles_service.dart';
 import '../../data/sources/realdebrid_service.dart';
+import '../../data/sources/tmdb_service.dart';
 import '../../data/sources/trakt_service.dart';
+import '../../state/archive.dart';
 import '../../state/connectivity.dart';
 import '../../state/live_quality.dart';
 import '../../state/downloads.dart';
@@ -23,6 +25,7 @@ import '../../state/scrub_thumbs.dart';
 import '../../platform/app_storage.dart';
 import '../../platform/desktop_window.dart';
 import '../../shared/device_class.dart';
+import '../../shared/episode_label.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
 import '../aurora_theme.dart';
@@ -58,6 +61,26 @@ class AuroraPlayContext {
   /// scrape). If it fails to open — the link can expire — the player drops the
   /// memory, resolves fresh once, and retries instead of showing an error.
   final bool rememberedUrl;
+}
+
+/// The name to show for an episode: TMDB's when it has one, else whatever can be
+/// salvaged from the source's own [raw] name. Null when neither knows it.
+///
+/// The queue spans every season, but the series screen has only fetched TMDB
+/// names for the seasons it displayed, so a binge that crosses into the next
+/// season needs the lookup here. It is DB-cached, and never blocks playback:
+/// until it answers (or if it can't, offline) the source's name stands.
+String? _watchEpisodeName(WidgetRef ref,
+    {required String showTitle,
+    required int season,
+    required int episode,
+    required String raw}) {
+  final show = cleanTitle(showTitle).title;
+  final meta = ref
+      .watch(tmdbSeasonProvider((title: show, season: season)))
+      .valueOrNull?[episode];
+  return (meta == null ? null : episodeName(meta.name, episode: episode)) ??
+      episodeName(raw, episode: episode, showTitle: show);
 }
 
 enum _Panel { none, queue, audio, subtitles }
@@ -359,7 +382,11 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
       if (mounted) setState(() => _duration = d);
     }));
     _subs.add(_player.stream.buffer.listen((b) {
-      if (mounted) setState(() => _buffered = b);
+      // Once per second of buffer, for the same reason as [_onPosition]: this
+      // fires many times a second while a stream fills, and each setState
+      // rebuilds the whole player over the video.
+      if (!mounted || b.inSeconds == _buffered.inSeconds) return;
+      setState(() => _buffered = b);
     }));
     _subs.add(_player.stream.tracks.listen((t) {
       _maybePickEnglishAudio(t.audio);
@@ -1349,7 +1376,11 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   Future<void> _toggleFavorite() async {
     if (_current.id == null) return;
     final favs = ref.read(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    await setFavorite(ref, _current, !favs.contains(_current.id));
+    final off = ref.read(archiveProvider).valueOrNull?.offMyList ?? const {};
+    // Same answer the heart shows: finished titles are out of the list.
+    final inList =
+        favs.contains(_current.id) && !off.contains(favKeyForItem(_current));
+    await setFavorite(ref, _current, !inList);
   }
 
   /// In-player source switch (IPTV ↔ Real-Debrid), keeping the position.
@@ -1570,8 +1601,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
 
   @override
   Widget build(BuildContext context) {
-    final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    final isFav = _current.id != null && favs.contains(_current.id);
+    final isFav = _current.id != null && watchInMyList(ref, _current);
     final rdOn = ref.watch(rdEnabledProvider).valueOrNull ?? false;
     final showSpinner = _buffering && !_reconnecting && _error == null;
     final panelOpen = _panel != _Panel.none;
@@ -1765,6 +1795,9 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
                     bottom: _controlsVisible ? 150 : 36,
                     child: _NextUpCard(
                       item: _queue[_index + 1],
+                      showTitle: widget.playContext?.title,
+                      episode:
+                          widget.playContext?.episodes?.elementAtOrNull(_index + 1),
                       secondsLeft: (_duration - _position).inSeconds,
                       focusable: _controlsVisible,
                       onPlay: () => _skip(1),
@@ -1972,9 +2005,24 @@ class _Chrome extends StatelessWidget {
 
   Widget _topBar(BuildContext context) {
     final (title, _, season, episode) = state._scrobbleIdentity();
-    final sub = !state._isLive && season != null && episode != null
-        ? 'S$season · E$episode'
-        : (state._isLive ? (state._current.groupTitle ?? '') : null);
+    final Widget? sub;
+    if (state._isLive) {
+      final group = state._current.groupTitle ?? '';
+      sub = group.isEmpty
+          ? null
+          : Text(group,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12.5, color: Aurora.textDim));
+    } else if (season != null && episode != null) {
+      sub = _EpisodeLine(
+          showTitle: title,
+          season: season,
+          episode: episode,
+          raw: state._current.name);
+    } else {
+      sub = null;
+    }
 
     return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
       AuroraIconButton(
@@ -2010,23 +2058,16 @@ class _Chrome extends StatelessWidget {
                 ),
               ),
             ]),
-            if ((sub != null && sub.isNotEmpty) || state._playingLocalFile)
+            if (sub != null || state._playingLocalFile)
               Padding(
                 padding: const EdgeInsets.only(top: 3),
                 child: Row(children: [
-                  if (sub != null && sub.isNotEmpty)
-                    Flexible(
-                      child: Text(sub,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 12.5, color: Aurora.textDim)),
-                    ),
+                  if (sub != null) Flexible(child: sub),
                   // The rule is "a download always wins over a stream", which
                   // is invisible by design — this is the one line that says
                   // which source you actually got, without becoming a banner.
                   if (state._playingLocalFile) ...[
-                    if (sub != null && sub.isNotEmpty) const SizedBox(width: 8),
+                    if (sub != null) const SizedBox(width: 8),
                     const OfflineChip(dense: true),
                   ],
                 ]),
@@ -2745,21 +2786,64 @@ class _LiveBanner extends ConsumerWidget {
   }
 }
 
-class _NextUpCard extends StatelessWidget {
+/// "S1 E2 · Lies" under the show title. Two lines, because on a phone the
+/// action buttons leave this column narrow enough to cut most names off.
+class _EpisodeLine extends ConsumerWidget {
+  const _EpisodeLine({
+    required this.showTitle,
+    required this.season,
+    required this.episode,
+    required this.raw,
+  });
+
+  final String showTitle;
+  final int season;
+  final int episode;
+  final String raw;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final name = _watchEpisodeName(ref,
+        showTitle: showTitle, season: season, episode: episode, raw: raw);
+    return Text(episodeLabel(season, episode, name),
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 12.5, color: Aurora.textDim));
+  }
+}
+
+class _NextUpCard extends ConsumerWidget {
   const _NextUpCard({
     required this.item,
+    required this.showTitle,
+    required this.episode,
     required this.secondsLeft,
     required this.focusable,
     required this.onPlay,
   });
 
   final StreamItem item;
+  final String? showTitle;
+
+  /// (season, episode) of [item]; null for a queue that isn't a series.
+  final (int, int)? episode;
   final int secondsLeft;
   final bool focusable;
   final VoidCallback onPlay;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final se = episode;
+    final label = se == null
+        ? cleanTitle(item.name).title
+        : episodeLabel(
+            se.$1,
+            se.$2,
+            _watchEpisodeName(ref,
+                showTitle: showTitle ?? '',
+                season: se.$1,
+                episode: se.$2,
+                raw: item.name));
     final card = Container(
       width: 292,
       padding: const EdgeInsets.all(10),
@@ -2789,7 +2873,7 @@ class _NextUpCard extends StatelessWidget {
                       letterSpacing: 0.8,
                       color: Aurora.accent)),
               const SizedBox(height: 3),
-              Text(cleanTitle(item.name).title,
+              Text(label,
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -3019,9 +3103,11 @@ class _QueueListState extends ConsumerState<_QueueList> {
                 widget.overviews != null && i < widget.overviews!.length
                     ? widget.overviews![i]
                     : null;
+            final name = _watchEpisodeName(ref,
+                showTitle: cleanShow, season: s, episode: e, raw: it.name);
             return _EpisodeTile(
               item: it,
-              episodeLabel: 'E$e',
+              title: episodeLabel(s, e, name),
               overview: overview,
               watched: isWatched(s, e),
               current: i == widget.currentIndex,
@@ -3038,7 +3124,7 @@ class _QueueListState extends ConsumerState<_QueueList> {
 class _EpisodeTile extends StatelessWidget {
   const _EpisodeTile({
     required this.item,
-    required this.episodeLabel,
+    required this.title,
     required this.overview,
     required this.watched,
     required this.current,
@@ -3046,7 +3132,7 @@ class _EpisodeTile extends StatelessWidget {
   });
 
   final StreamItem item;
-  final String episodeLabel;
+  final String title;
   final String? overview;
   final bool watched;
   final bool current;
@@ -3054,7 +3140,6 @@ class _EpisodeTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final title = cleanTitle(item.name).title;
     return AuroraFocusable(
       radius: 12,
       scale: 1.0,
@@ -3103,7 +3188,7 @@ class _EpisodeTile extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text('$episodeLabel · $title',
+                Text(title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -3229,3 +3314,13 @@ Widget debugBrightnessRail({
     );
 
 void _noopActivity() {}
+
+/// Test hook for the player's episode line; see [debugBrightnessRail].
+Widget debugEpisodeLine({
+  required String showTitle,
+  required int season,
+  required int episode,
+  required String raw,
+}) =>
+    _EpisodeLine(
+        showTitle: showTitle, season: season, episode: episode, raw: raw);

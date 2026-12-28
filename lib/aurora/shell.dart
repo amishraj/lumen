@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/sources/trakt_service.dart';
 import '../main.dart' show bootFirstFrameMs, bootStopwatch;
+import '../state/archive.dart';
 import '../state/connectivity.dart';
 import '../state/downloads.dart';
 import '../state/providers.dart';
@@ -117,7 +118,9 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
       if (away == null || DateTime.now().difference(away) < _resumeSyncAfter) {
         return;
       }
-      unawaited(runSync(ref));
+      unawaited(runSync(ref).then((_) {
+        if (mounted) unawaited(ref.read(archiveServiceProvider).sweep());
+      }));
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _leftForegroundAt ??= DateTime.now();
@@ -323,6 +326,8 @@ class _AuroraShellState extends ConsumerState<AuroraShell>
             ref.invalidate(traktWatchedEpisodesProvider);
           }
         } catch (_) {/* offline — snapshots already shown */}
+        // Last: it reads the episodes the two pulls above may have landed.
+        if (mounted) unawaited(ref.read(archiveServiceProvider).sweep());
       });
       Future.delayed(const Duration(seconds: 6), () async {
         if (!mounted) return;

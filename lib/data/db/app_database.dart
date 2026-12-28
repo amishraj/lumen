@@ -14,6 +14,20 @@ import '../sync/sync_clock.dart';
 import '../sync/synced_settings.dart';
 import 'sync_origin.dart';
 
+/// Prefix of a show's archive marker in `episode_progress`:
+/// `arc:show:<tk>`. See lib/state/archive.dart for what its states mean.
+const kArchivePrefix = 'arc:';
+
+/// A row that decides whether a title is archived. [position] is the marker's
+/// `through` ordinal for shows and a playback position for movies.
+typedef ArchiveRow = ({
+  String key,
+  bool watched,
+  bool deleted,
+  int position,
+  int updatedAt,
+});
+
 /// Single SQLite database. This is the source of truth — the UI never holds the
 /// full channel set in memory; it queries indexed, paginated windows from here.
 class AppDatabase {
@@ -700,8 +714,9 @@ class AppDatabase {
   /// Refresh the `progress` projection rows for ONE portable key after a
   /// write — a targeted indexed statement instead of a full rebuild.
   Future<void> _projectProgressKey(String key) async {
-    // Episode keys never project (see _rebuildProjections for why).
-    if (key.contains('|')) return;
+    // Episode keys never project (see _rebuildProjections for why), and an
+    // archive marker is not progress.
+    if (key.contains('|') || key.startsWith(kArchivePrefix)) return;
     final isShow = key.startsWith('show:');
     final tkey = isShow ? key.substring(5) : key.substring(6);
     final kind = isShow ? 'series' : 'movie';
@@ -820,7 +835,7 @@ class AppDatabase {
     // push at player close, plus app open / resume / pause. Everything else
     // (favorites, pins, settings, sources) is a discrete user action and
     // should reach the account promptly.
-    if (ns != 'prog') _outboxDirty = true;
+    if (ns != 'prog' || k.startsWith(kArchivePrefix)) _outboxDirty = true;
   }
 
   bool _outboxDirty = false;
@@ -909,6 +924,17 @@ class AppDatabase {
   Future<void> saveEpisodeProgress(String key, int posMs, int durMs,
       {SyncOrigin origin = SyncOrigin.local}) async {
     final watched = durMs > 0 && posMs / durMs >= watchedThreshold ? 1 : 0;
+    // The opening minute of something already watched is a peek, not a rewatch.
+    // Recording it would clear the watched flag, and with it the title's place
+    // in the Archive, because someone opened it to check which film it was.
+    if (watched == 0 && posMs < 60000) {
+      final have = await db.query('episode_progress',
+          columns: ['ep_key'],
+          where: 'ep_key=? AND watched=1 AND deleted=0',
+          whereArgs: [key],
+          limit: 1);
+      if (have.isNotEmpty) return;
+    }
     final at = SyncClock.now();
     await db.transaction((txn) async {
       await txn.insert(
@@ -1021,6 +1047,9 @@ class AppDatabase {
             deleted: !watched);
       }
     });
+    // Unlike a playback checkpoint this is one deliberate tap, so it should
+    // reach the account promptly (see [_journal]).
+    if (origin.journals) _outboxDirty = true;
     for (final key in list) {
       await _projectProgressKey(key);
     }
@@ -1102,6 +1131,66 @@ class AppDatabase {
       );
     }
     return out;
+  }
+
+  // ---- Archive -------------------------------------------------------------
+
+  /// Watched movies plus every show marker, tombstones included (a marker
+  /// cleared by hand is what stops a show being archived again).
+  Future<List<ArchiveRow>> archiveRows() async {
+    final rows = await db.query('episode_progress',
+        columns: ['ep_key', 'watched', 'deleted', 'position_ms', 'updated_at'],
+        where: "(ep_key LIKE 'movie:%' AND watched=1 AND deleted=0) "
+            "OR ep_key LIKE '$kArchivePrefix%'");
+    return [
+      for (final r in rows)
+        (
+          key: r['ep_key'] as String,
+          watched: (r['watched'] as int? ?? 0) == 1,
+          deleted: (r['deleted'] as int? ?? 0) == 1,
+          position: (r['position_ms'] as int?) ?? 0,
+          updatedAt: (r['updated_at'] as int?) ?? 0,
+        ),
+    ];
+  }
+
+  /// Write a show's archive marker. Neither [archived] nor [returned] clears
+  /// it, as a tombstone so the clearing syncs.
+  Future<void> setShowArchive(String showKey,
+      {required bool archived, bool returned = false, int through = 0}) async {
+    final key = '$kArchivePrefix$showKey';
+    final at = SyncClock.now();
+    final live = archived || returned;
+    await db.transaction((txn) async {
+      await txn.insert(
+        'episode_progress',
+        {
+          'ep_key': key,
+          'position_ms': through,
+          'duration_ms': 0,
+          'watched': archived ? 1 : 0,
+          'updated_at': at,
+          'deleted': live ? 0 : 1,
+          'synthetic': 0,
+          'origin': SyncOrigin.local.name,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await _journal(txn, SyncOrigin.local, 'prog', key,
+          live ? {'p': through, 'd': 0, 'w': archived ? 1 : 0} : null,
+          deleted: !live, updatedAt: at);
+    });
+    _notifyOutbox();
+  }
+
+  /// fav_key → when it was added to My List.
+  Future<Map<String, int>> favoritedAt() async {
+    final rows = await db.query('favorites_v2',
+        columns: ['fav_key', 'added_at'], where: 'deleted=0');
+    return {
+      for (final r in rows)
+        r['fav_key'] as String: (r['added_at'] as int?) ?? 0,
+    };
   }
 
   // ---- Settings (key/value) ------------------------------------------------
@@ -1829,6 +1918,56 @@ class AppDatabase {
       await _projectProgressKey(key);
     }
     _notifyOutbox();
+  }
+
+  /// Fold Trakt's watched history in: portable key → when Trakt says it was
+  /// last watched (0 = unknown). Returns true when anything changed.
+  ///
+  /// Last-write-wins against what is here, using Trakt's own time rather than
+  /// "now". Stamping these "now" made every import look like fresh activity,
+  /// and overwrote a deliberate un-watch the next time the history was read.
+  Future<bool> applyTraktWatched(Map<String, int> watchedAt) async {
+    if (watchedAt.isEmpty) return false;
+    final have = <String, ({bool watched, int at})>{
+      for (final r in await db.query('episode_progress',
+          columns: ['ep_key', 'watched', 'deleted', 'updated_at'],
+          where: "ep_key LIKE 'movie:%' OR ep_key LIKE 'show:%'"))
+        r['ep_key'] as String: (
+          watched: r['watched'] == 1 && r['deleted'] != 1,
+          at: (r['updated_at'] as int?) ?? 0,
+        ),
+    };
+    final todo = <String, int>{
+      for (final e in watchedAt.entries)
+        if (have[e.key] == null ||
+            (!have[e.key]!.watched && e.value > have[e.key]!.at))
+          e.key: e.value > 0 ? e.value : SyncClock.now(),
+    };
+    if (todo.isEmpty) return false;
+    await db.transaction((txn) async {
+      final batch = txn.batch();
+      for (final e in todo.entries) {
+        batch.insert(
+          'episode_progress',
+          {
+            'ep_key': e.key,
+            'position_ms': 0,
+            'duration_ms': 0,
+            'watched': 1,
+            'updated_at': e.value,
+            'deleted': 0,
+            'synthetic': 0,
+            'origin': SyncOrigin.trakt.name,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true, continueOnError: true);
+    });
+    for (final key in todo.keys) {
+      await _projectProgressKey(key);
+    }
+    return true;
   }
 
   /// Clear the watched flag on a title (the season un-watch toggle must also
