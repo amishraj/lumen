@@ -403,7 +403,10 @@ final class DownloadCenter: NSObject {
 
   private func refreshActivity(onlyIfDue: Bool = false) {
     guard let activity else { return }
-    if onlyIfDue, Date().timeIntervalSince(lastActivityUpdate) < 1 { return }
+    // iOS drops updates that come too often from the background, where the
+    // projection moves the bar by itself anyway.
+    let interval: TimeInterval = inBackground ? 15 : 2
+    if onlyIfDue, Date().timeIntervalSince(lastActivityUpdate) < interval { return }
     lastActivityUpdate = Date()
 
     let order = Dictionary(

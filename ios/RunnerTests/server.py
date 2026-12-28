@@ -31,11 +31,12 @@ class Handler(BaseHTTPRequestHandler):
         if asked:
             self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
         self.end_headers()
-        pause = seconds * CHUNK / size
+        began = time.monotonic()
         try:
             for at in range(start, size, CHUNK):
                 self.wfile.write(b"x" * min(CHUNK, size - at))
-                time.sleep(pause)
+                due = began + seconds * (at + CHUNK - start) / size
+                time.sleep(max(0, due - time.monotonic()))
         except OSError:
             pass
 

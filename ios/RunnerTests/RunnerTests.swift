@@ -120,6 +120,6 @@ extension RunnerTests {
     }
     c.whenLoaded { _ = c.apply([mk("la", 0, 0), mk("lb", 1, 200), mk("lc", 2, 400)], handover: true) }
     let e = expectation(description: "x"); e.isInverted = true
-    wait(for: [e], timeout: 75)
+    wait(for: [e], timeout: 120)
   }
 }
