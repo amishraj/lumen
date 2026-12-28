@@ -7,11 +7,14 @@ import '../aurora_focus.dart';
 import '../aurora_navigation.dart';
 import '../aurora_theme.dart';
 import '../screens/aurora_continue.dart';
+import '../screens/aurora_upcoming.dart';
 import '../widgets/aurora_cards.dart';
 import '../widgets/aurora_shelf.dart';
+import '../widgets/aurora_upcoming_card.dart';
 import '../widgets/aurora_up_to_nav.dart';
 import '../../state/connectivity.dart';
 import '../../state/downloads.dart';
+import '../../state/upcoming.dart';
 import '../screens/aurora_downloads.dart';
 import '../widgets/aurora_buttons.dart';
 
@@ -37,7 +40,13 @@ class AuroraMyStuffPage extends ConsumerWidget {
         ref.watch(favoritesByKindProvider(StreamKind.live)).valueOrNull;
     final recent = ref.watch(recentlyWatchedProvider).valueOrNull;
 
-    final empty = (continueW?.isEmpty ?? false) &&
+    final upcoming = ref.watch(upcomingProvider).valueOrNull;
+    final upNext = upcoming == null ? null : nextPerShow(upcoming);
+    final tracksShows =
+        ref.watch(trackedShowsProvider).valueOrNull?.isNotEmpty ?? false;
+
+    final empty = !tracksShows &&
+        (continueW?.isEmpty ?? false) &&
         (cwExternal?.isEmpty ?? true) &&
         (movies?.isEmpty ?? false) &&
         (shows?.isEmpty ?? false) &&
@@ -76,6 +85,21 @@ class AuroraMyStuffPage extends ConsumerWidget {
                 padding: EdgeInsets.fromLTRB(margin, 18, margin, 0),
                 child: _DownloadsEntry(),
               ),
+            // With nothing dated there is no rail to hang a › on, so the page
+            // gets a plain entry instead of disappearing.
+            if (tracksShows && upNext != null && upNext.isEmpty)
+              Padding(
+                padding: EdgeInsets.fromLTRB(margin, 6, margin, 0),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: AuroraListRow(
+                    icon: Icons.event_rounded,
+                    title: 'Upcoming Episodes',
+                    subtitle: 'No dates announced for your shows yet',
+                    onTap: () => openUpcoming(context),
+                  ),
+                ),
+              ),
             // Capped like Home's — the › header opens the full list.
             AuroraShelf<StreamItem>(
               title: 'Continue Watching',
@@ -113,6 +137,17 @@ class AuroraMyStuffPage extends ConsumerWidget {
                 onTap: () => openAuroraItem(context, ref, it),
                 onLongPress: () => dismissFromContinueWatching(ref, it),
               ),
+            ),
+            AuroraShelf<UpcomingEntry>(
+              title: 'Upcoming Episodes',
+              items: upNext?.take(kContinueWatchingRailLimit).toList(),
+              totalCount: upNext?.length,
+              hideWhileLoading: true,
+              onMore: () => openUpcoming(context),
+              rowHeight: AuroraUpcomingCard.rowHeight(wideW),
+              skeletonWidth: wideW,
+              itemBuilder: (context, e, i) =>
+                  AuroraUpcomingCard(entry: e, width: wideW),
             ),
             AuroraShelf<StreamItem>(
               title: 'My Movies',

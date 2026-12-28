@@ -452,9 +452,17 @@ class TmdbService {
   Future<List<TmdbEpisode>> seasonEpisodes(String showTitle, int season) async {
     final info = await lookup(showTitle, isShow: true);
     if (info?.tmdbId == null) return [];
-    final data = await _cachedGet('tmdb:season:${info!.tmdbId}:$season',
-        '/tv/${info.tmdbId}/season/$season',
-        ttl: const Duration(days: 7));
+    return seasonEpisodesById(info!.tmdbId!, season);
+  }
+
+  /// [seasonEpisodes] when the show is already resolved. [maxAge] is how old a
+  /// cached copy may be: names and stills keep for a week, but a schedule that
+  /// is still being announced does not.
+  Future<List<TmdbEpisode>> seasonEpisodesById(int tmdbId, int season,
+      {Duration maxAge = const Duration(days: 7)}) async {
+    final data = await _cachedGet(
+        'tmdb:season:$tmdbId:$season', '/tv/$tmdbId/season/$season',
+        ttl: maxAge);
     final list = data is Map ? data['episodes'] : null;
     final out = <TmdbEpisode>[];
     if (list is List) {
@@ -469,6 +477,7 @@ class TmdbService {
                   : null,
           still: posterUrl(e['still_path'] as String?, size: 'w300'),
           rating: (e['vote_average'] as num?)?.toDouble(),
+          airDate: e['air_date'] as String?,
         ));
       }
     }
@@ -525,12 +534,16 @@ class TmdbEpisode {
   final String? overview;
   final String? still;
   final double? rating;
+
+  /// `YYYY-MM-DD`, a calendar day with no zone. Null until announced.
+  final String? airDate;
   const TmdbEpisode({
     required this.number,
     required this.name,
     this.overview,
     this.still,
     this.rating,
+    this.airDate,
   });
 }
 

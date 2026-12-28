@@ -12,6 +12,7 @@ import '../../state/connectivity.dart';
 import '../../state/detail_bundle.dart';
 import '../../state/downloads.dart';
 import '../../state/providers.dart';
+import '../../state/upcoming.dart';
 import '../../shared/device_class.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
@@ -21,11 +22,13 @@ import '../aurora_providers.dart';
 import '../aurora_theme.dart';
 import '../screens/aurora_continue.dart';
 import '../screens/aurora_downloads.dart';
+import '../screens/aurora_upcoming.dart';
 import '../widgets/aurora_badges.dart';
 import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_cards.dart';
 import '../widgets/aurora_image.dart';
 import '../widgets/aurora_shelf.dart';
+import '../widgets/aurora_upcoming_card.dart';
 import '../../shared/smooth_scroll.dart';
 
 /// Aurora Home: one cinematic billboard, then dense, calm shelves.
@@ -139,6 +142,22 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
                 width: wideW,
                 onTap: () => openAuroraItem(context, ref, it),
                 onLongPress: () => dismissFromContinueWatching(ref, it),
+              ),
+            )
+      ),
+      // The reminder: My List shows with an episode landing in the next two
+      // weeks. Removes itself when there is nothing to remind anyone about.
+      (
+        'coming-soon',
+        () => _DeferredRow(
+              (context, dref) => AuroraShelf<UpcomingEntry>(
+                title: 'Coming Soon for You',
+                items: dref.watch(favoritesComingSoonProvider),
+                onMore: () => openUpcoming(context),
+                rowHeight: AuroraUpcomingCard.rowHeight(wideW),
+                skeletonWidth: wideW,
+                itemBuilder: (context, e, i) =>
+                    AuroraUpcomingCard(entry: e, width: wideW),
               ),
             )
       ),
