@@ -37,6 +37,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
 
+  // Draw with Skia. Flutter 3.47 made Impeller the default on Windows, where it
+  // runs over OpenGL ES and is many times slower at exactly what Lumen is made
+  // of, gradients and shadows over artwork, whatever the GPU:
+  // https://github.com/flutter/flutter/issues/190401 (gradients)
+  // https://github.com/flutter/flutter/issues/191353 (shadows, render passes)
+  // https://github.com/flutter/flutter/issues/191860 (slower startup)
+  // Revisit when those close. The Windows integration test guards this.
+  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
+
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);

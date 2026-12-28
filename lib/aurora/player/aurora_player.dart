@@ -381,7 +381,11 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
       if (mounted) setState(() => _duration = d);
     }));
     _subs.add(_player.stream.buffer.listen((b) {
-      if (mounted) setState(() => _buffered = b);
+      // Once per second of buffer, for the same reason as [_onPosition]: this
+      // fires many times a second while a stream fills, and each setState
+      // rebuilds the whole player over the video.
+      if (!mounted || b.inSeconds == _buffered.inSeconds) return;
+      setState(() => _buffered = b);
     }));
     _subs.add(_player.stream.tracks.listen((t) {
       _maybePickEnglishAudio(t.audio);
