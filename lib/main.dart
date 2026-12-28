@@ -14,6 +14,7 @@ import 'shared/device_class.dart';
 import 'shared/input_mode.dart';
 import 'shared/screens/onboarding_flow.dart';
 import 'state/credential_vault.dart';
+import 'state/frame_stats.dart';
 import 'state/providers.dart';
 
 /// Startup instrumentation: ms from main() to the first home-shell frame,
@@ -34,10 +35,12 @@ void main() async {
   // The in-memory decoded-image budget. Flutter's default is 100 MiB / 1000
   // images — on a 1 GB Fire TV with a ~200 MB heap that single ceiling is
   // half the budget (home holds ~50 live images + up to three ~4 MB hero
-  // backdrops). Android (incl. every TV box) gets a tighter cap; desktops
-  // keep the default headroom.
+  // backdrops). Android (incl. every TV box) gets a tighter cap. Desktops get a
+  // roomier one: at a high-DPI window size the default holds only a few
+  // screens of posters, so scrolling back up decoded them all again.
+  final desktop = Platform.isWindows || Platform.isMacOS;
   PaintingBinding.instance.imageCache.maximumSizeBytes =
-      Platform.isAndroid ? 56 << 20 : 100 << 20;
+      Platform.isAndroid ? 56 << 20 : (desktop ? 256 << 20 : 100 << 20);
   // …and the object count, which is a separate ceiling Flutter defaults to
   // 1000. Bytes alone doesn't bound it: a shelf of small posters can hold a
   // thousand entries well under the byte cap while every one of them pins a
@@ -49,6 +52,7 @@ void main() async {
   // Track keyboard/remote vs pointer so focus highlights only show for the former.
   InputMode.install();
   DesktopWindow.install();
+  if (desktop) FrameStats.instance.install();
   // Keep the reinstall vault fresh whenever an account/API setting changes,
   // wherever it changed from.
   CredentialVault.instance.installAutoSave();

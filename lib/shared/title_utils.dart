@@ -42,3 +42,25 @@ TitleParts cleanTitle(String raw) {
   final fallback = raw.trim();
   return TitleParts(fallback.isNotEmpty ? fallback : raw, lang);
 }
+
+final _releaseYear =
+    RegExp(r'[(\[]((?:19|20)\d{2})[)\]]|\s[-–]\s*((?:19|20)\d{2})\s*$');
+
+/// The release year a raw name states outright: "Dune (2021)", "Dune - 2021".
+/// A bare trailing number is not trusted, because it can be the title itself
+/// ("Blade Runner 2049").
+int? statedYear(String raw) {
+  final m = _releaseYear.firstMatch(raw);
+  return m == null ? null : int.parse(m.group(1) ?? m.group(2)!);
+}
+
+/// Could these be the same film? Sources disagree by a year over festival and
+/// general release dates, and an unknown year rules nothing out.
+bool yearsAgree(int? a, int? b) =>
+    a == null || b == null || (a - b).abs() <= 1;
+
+/// Title keys are lowercase; a card built from one shouldn't read that way.
+String titleCase(String s) => s
+    .split(' ')
+    .map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}')
+    .join(' ');

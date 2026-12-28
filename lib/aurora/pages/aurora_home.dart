@@ -8,10 +8,12 @@ import '../../data/repositories/library_repository.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/tmdb_service.dart';
 import '../../data/sources/trakt_service.dart';
+import '../../state/archive.dart';
 import '../../state/connectivity.dart';
 import '../../state/detail_bundle.dart';
 import '../../state/downloads.dart';
 import '../../state/providers.dart';
+import '../../state/upcoming.dart';
 import '../../shared/device_class.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
@@ -21,11 +23,13 @@ import '../aurora_providers.dart';
 import '../aurora_theme.dart';
 import '../screens/aurora_continue.dart';
 import '../screens/aurora_downloads.dart';
+import '../screens/aurora_upcoming.dart';
 import '../widgets/aurora_badges.dart';
 import '../widgets/aurora_buttons.dart';
 import '../widgets/aurora_cards.dart';
 import '../widgets/aurora_image.dart';
 import '../widgets/aurora_shelf.dart';
+import '../widgets/aurora_upcoming_card.dart';
 import '../../shared/smooth_scroll.dart';
 
 /// Aurora Home: one cinematic billboard, then dense, calm shelves.
@@ -139,6 +143,22 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
                 width: wideW,
                 onTap: () => openAuroraItem(context, ref, it),
                 onLongPress: () => dismissFromContinueWatching(ref, it),
+              ),
+            )
+      ),
+      // The reminder: My List shows with an episode landing in the next two
+      // weeks. Removes itself when there is nothing to remind anyone about.
+      (
+        'coming-soon',
+        () => _DeferredRow(
+              (context, dref) => AuroraShelf<UpcomingEntry>(
+                title: 'Coming Soon for You',
+                items: dref.watch(favoritesComingSoonProvider),
+                onMore: () => openUpcoming(context),
+                rowHeight: AuroraUpcomingCard.rowHeight(wideW),
+                skeletonWidth: wideW,
+                itemBuilder: (context, e, i) =>
+                    AuroraUpcomingCard(entry: e, width: wideW),
               ),
             )
       ),
@@ -307,7 +327,7 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
             .take(3)
             .toList();
     final because = ref.watch(tmdbBecauseYouWatchedProvider).valueOrNull;
-    final watchlist = settled(ref.watch(traktWatchlistProvider));
+    final watchlist = settled(ref.watch(visibleTraktWatchlistProvider));
     final cwSplit = ref.watch(continueWatchingSplitProvider).valueOrNull;
     final cwOwn = cwSplit?.own;
     final cwExternal = cwSplit?.external;
@@ -937,10 +957,7 @@ class _BillboardState extends ConsumerState<_Billboard> {
     // One bool, not the whole set: watching favouriteIds whole rebuilt the
     // entire hero — backdrop, scrims, metadata column — every time any
     // favourite anywhere changed.
-    final id = item.id;
-    final isFav = id != null &&
-        ref.watch(favoriteIdsProvider
-            .select((v) => v.valueOrNull?.contains(id) ?? false));
+    final isFav = watchInMyList(ref, item);
     final title = cleanTitle(item.name).title;
     final meta = <String>[
       if (omdb?.year != null && omdb!.year!.isNotEmpty) omdb.year!,
@@ -1206,8 +1223,7 @@ class _CompactHero extends ConsumerWidget {
         ? (bundle?.tmdb?.poster ?? item.logo ?? bundle?.tmdb?.backdrop)
         : (bundle?.tmdb?.backdrop ?? item.logo ?? bundle?.tmdb?.poster);
     final omdb = bundle?.omdb;
-    final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    final isFav = item.id != null && favs.contains(item.id);
+    final isFav = watchInMyList(ref, item);
     final title = cleanTitle(item.name).title;
 
     return Stack(fit: StackFit.expand, children: [

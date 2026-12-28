@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -75,6 +76,11 @@ void main() {
       await tester.pump();
     }
   }
+
+  testWidgets('draws with Skia, not Impeller', (tester) async {
+    // Only Impeller supports shader image filters. See windows/runner/main.cpp.
+    expect(ImageFilter.isShaderFilterSupported, isFalse);
+  });
 
   testWidgets('database opens in Local AppData, with full-text search',
       (tester) async {
