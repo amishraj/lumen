@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../data/models/models.dart';
 import '../data/sources/tmdb_service.dart';
 import '../data/sources/trakt_service.dart';
+import '../shared/title_utils.dart';
 import 'archive.dart';
 import 'connectivity.dart';
 import 'providers.dart';
@@ -104,11 +105,6 @@ class TrackedShow {
   });
 }
 
-String _titleCase(String s) => s
-    .split(' ')
-    .map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}')
-    .join(' ');
-
 /// Union every place a show can be "yours" into one entry per title.
 ///
 /// Favorites come first: their schedules are fetched first, so on a cold cache
@@ -160,7 +156,7 @@ List<TrackedShow> buildTrackedShows({
         key: key,
         title: names[key] ??
             libraryName?.call(key.substring(prefix.length)) ??
-            _titleCase(key.substring(prefix.length)),
+            titleCase(key.substring(prefix.length)),
         favorite: favoriteKeys.contains(key),
         archived: archivedKeys.contains(key),
       ),
@@ -443,10 +439,78 @@ List<UpcomingEntry> favoritesComingSoon(
 /// the same thing as "nothing is coming".
 typedef ScheduleFetcher = Future<ShowSchedule?> Function(TrackedShow show);
 
+/// Ask TMDB what is coming for [show]. The show's own record names only the
+/// single next episode, so when there is one its season is read too — that is
+/// where the rest of the announced dates are.
+Future<ShowSchedule?> fetchSchedule(
+    TmdbService svc, TrackedShow show, DateTime now) async {
+  final air = await svc.airStatus(show.title);
+  if (air == null) return null;
+  final next = air.next;
+  final season = next == null
+      ? const <TmdbEpisode>[]
+      : await svc.seasonEpisodesById(air.tmdbId, next.season,
+          maxAge: const Duration(hours: 12));
+  return scheduleFrom(air, season, now, fallbackTitle: show.title);
+}
+
+/// [season] is the full listing of `air.next`'s season, empty when there is
+/// no next episode or the listing couldn't be read.
+ShowSchedule scheduleFrom(
+    ShowAirStatus air, List<TmdbEpisode> season, DateTime now,
+    {String fallbackTitle = ''}) {
+  final found = <(int, int), ScheduledEpisode>{};
+  void add(int s, int e, String? airDate, String? name) {
+    final date = parseAirDate(airDate);
+    if (s < 1 || date == null || daysUntil(date, now) < 0) return;
+    found[(s, e)] =
+        ScheduledEpisode(season: s, episode: e, date: date, name: name);
+  }
+
+  final next = air.next, last = air.last;
+  // `last` too: on the day itself TMDB already counts the episode as aired.
+  for (final e in [last, next]) {
+    if (e != null) add(e.season, e.episode, e.airDate, e.name);
+  }
+  if (next != null) {
+    for (final e in season) {
+      add(next.season, e.number, e.airDate, e.name);
+    }
+  }
+
+  // Seasons beyond the one in progress. A season's air date is its premiere's.
+  int? undated;
+  if (!air.ended) {
+    final current = [last?.season ?? 0, next?.season ?? 0]
+        .reduce((a, b) => a > b ? a : b);
+    for (final s in air.seasons) {
+      final n = (s['season_number'] as num?)?.toInt() ?? 0;
+      if (n <= current) continue;
+      final date = s['air_date'] as String?;
+      if (parseAirDate(date) != null) {
+        add(n, 1, date, null);
+      } else if (undated == null || n < undated) {
+        undated = n;
+      }
+    }
+  }
+
+  return ShowSchedule(
+    title: air.title.isEmpty ? fallbackTitle : air.title,
+    poster: air.poster,
+    backdrop: air.backdrop,
+    ended: air.ended,
+    episodes: found.values.toList(),
+    undatedSeason: undated,
+    checkedAt: now.millisecondsSinceEpoch,
+  );
+}
+
 /// Overridable so tests drive the refresh without a network.
 final scheduleFetcherProvider = FutureProvider<ScheduleFetcher>((ref) async {
   final svc = await ref.watch(tmdbServiceProvider.future);
-  return (show) => fetchSchedule(svc, show, DateTime.now());
+  final clock = ref.watch(upcomingClockProvider);
+  return (show) => fetchSchedule(svc, show, clock());
 });
 
 /// Overridable clock.
@@ -584,4 +648,3 @@ final favoritesComingSoonProvider = Provider<List<UpcomingEntry>>((ref) {
   final all = ref.watch(upcomingProvider).valueOrNull ?? const [];
   return favoritesComingSoon(all, ref.watch(upcomingClockProvider)());
 });
-Future<ShowSchedule?> fetchSchedule(TmdbService s, TrackedShow t, DateTime n) async => null;

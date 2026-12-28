@@ -5,6 +5,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/models.dart';
 import '../../data/sources/realdebrid_service.dart';
+import '../../data/sources/trakt_service.dart';
+import '../../state/archive.dart';
 import '../../state/detail_bundle.dart';
 import '../../state/downloads.dart';
 import '../../state/providers.dart';
@@ -151,14 +153,10 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
     final info = bundle.valueOrNull?.omdb;
     final tmdb = bundle.valueOrNull?.tmdb;
     final loading = bundle.isLoading;
-    final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    // Library rows check the id set; debrid-only titles (id == null) are
-    // favoritable too since v5 — their state rides favorites_v2 by key.
-    final favKeys =
-        ref.watch(favoriteKeysProvider).valueOrNull ?? const <String>{};
-    final isFav = item.id != null
-        ? favs.contains(item.id)
-        : favKeys.contains(favKeyForItem(item));
+    final isFav = watchInMyList(ref, item);
+    final watchedKey = movieProgressKey(cleanTitle(item.name).title);
+    final watched = ref.watch(archiveProvider.select(
+        (v) => v.valueOrNull?.movies.containsKey(watchedKey) ?? false));
     // Library items resume by stream id; debrid-only titles (no id) by their
     // title-keyed local progress — previously they simply had no Resume.
     double? fraction;
@@ -170,7 +168,11 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
           .valueOrNull
           ?.fraction;
     }
-    final resumable = fraction != null && fraction >= 0.02 && fraction <= 0.97;
+    // Finished wins over a leftover resume point, as it does on the cards.
+    final resumable = !watched &&
+        fraction != null &&
+        fraction >= 0.02 &&
+        fraction <= 0.97;
     final rdOn = ref.watch(rdEnabledProvider).valueOrNull ?? false;
     final recs = ref
         .watch(auroraRecsProvider(
@@ -331,6 +333,13 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
                         icon: isFav ? Icons.check_rounded : Icons.add_rounded,
                         onPressed: () => _toggleList(isFav),
                       ),
+                      AuroraPillButton(
+                        label: watched ? 'Watched' : 'Mark as watched',
+                        icon: watched
+                            ? Icons.check_circle_rounded
+                            : Icons.check_circle_outline_rounded,
+                        onPressed: () => _toggleWatched(watched),
+                      ),
                       if (downloadsSupported) _downloadButton(),
                     ]),
                     if (rdOn)
@@ -391,6 +400,54 @@ class _AuroraDetailScreenState extends ConsumerState<AuroraDetailScreen> {
         ),
       ]),
     );
+  }
+
+  /// Watched and archived are one thing for a movie, so this is both.
+  ///
+  /// Marking is a tap and easy to take back. Un-marking also removes the plays
+  /// from Trakt, which can't be put back with their dates, so that one asks.
+  Future<void> _toggleWatched(bool watched) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final archive = ref.read(archiveServiceProvider);
+    if (watched) {
+      final onTrakt = await ref
+          .read(traktConnectedProvider.future)
+          .catchError((Object _) => false);
+      if (!mounted) return;
+      final ok = !onTrakt ||
+          (await showDialog<bool>(
+                context: context,
+                builder: (context) => AlertDialog(
+                  backgroundColor: Aurora.bgRaised,
+                  title: const Text('Mark as not watched?'),
+                  content: const Text(
+                      'This also removes it from your Trakt history.',
+                      style: TextStyle(color: Aurora.textDim)),
+                  actions: [
+                    TextButton(
+                        autofocus: true,
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('Cancel')),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: const Text('Mark not watched')),
+                  ],
+                ),
+              ) ??
+              false);
+      if (!ok) return;
+    }
+    await archive.setMovieWatched(item, !watched);
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        backgroundColor: Aurora.bgRaised,
+        content: Text(
+            watched
+                ? 'Marked as not watched.'
+                : 'Watched. You can find it in your Archive.',
+            style: const TextStyle(color: Aurora.text)),
+      ));
   }
 
   Future<void> _toggleList(bool isFav) async {

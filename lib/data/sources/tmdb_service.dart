@@ -446,6 +446,20 @@ class TmdbService {
     return null;
   }
 
+  /// Where a show stands: what aired last, what airs next, whether it is over.
+  ///
+  /// Separate from [lookup], which is cached forever and so can never notice a
+  /// new episode. Null means "couldn't find out", never "nothing upcoming".
+  Future<ShowAirStatus?> airStatus(String showTitle) async {
+    final id = (await lookup(showTitle, isShow: true))?.tmdbId;
+    if (id == null) return null;
+    final data = await _cachedGet('tmdb:air:$id', '/tv/$id',
+        ttl: const Duration(hours: 12));
+    return data is Map
+        ? ShowAirStatus.fromJson(Map<String, dynamic>.from(data))
+        : null;
+  }
+
   /// Per-episode metadata for one season of a show: canonical episode names,
   /// overviews, stills and ratings. Resolves the show by title (cached), then
   /// fetches the season. Cached for a week.
@@ -545,6 +559,71 @@ class TmdbEpisode {
     this.rating,
     this.airDate,
   });
+}
+
+/// One scheduled or aired episode. [airDate] is TMDB's plain `YYYY-MM-DD`: it
+/// carries no time or zone, so parsing it as an instant shifts the day.
+typedef AiringEpisode = ({
+  int season,
+  int episode,
+  String name,
+  String? airDate,
+});
+
+/// A show's broadcast state, from [TmdbService.airStatus].
+class ShowAirStatus {
+  final int tmdbId;
+  final String title;
+
+  /// TMDB's own wording: "Returning Series", "Ended", "Canceled", …
+  final String status;
+  final AiringEpisode? last;
+  final AiringEpisode? next;
+  final String? poster;
+  final String? backdrop;
+  final List<Map<String, dynamic>> seasons;
+
+  const ShowAirStatus({
+    required this.tmdbId,
+    this.title = '',
+    this.status = '',
+    this.last,
+    this.next,
+    this.poster,
+    this.backdrop,
+    this.seasons = const [],
+  });
+
+  bool get ended => status == 'Ended' || status == 'Canceled';
+
+  factory ShowAirStatus.fromJson(Map<String, dynamic> d) {
+    AiringEpisode? episode(Object? e) {
+      if (e is! Map || e['season_number'] is! num || e['episode_number'] is! num) {
+        return null;
+      }
+      final date = '${e['air_date'] ?? ''}';
+      return (
+        season: (e['season_number'] as num).toInt(),
+        episode: (e['episode_number'] as num).toInt(),
+        name: '${e['name'] ?? ''}',
+        airDate: date.isEmpty ? null : date,
+      );
+    }
+
+    return ShowAirStatus(
+      tmdbId: (d['id'] as num?)?.toInt() ?? 0,
+      title: '${d['name'] ?? ''}',
+      status: '${d['status'] ?? ''}',
+      last: episode(d['last_episode_to_air']),
+      next: episode(d['next_episode_to_air']),
+      poster: TmdbService.posterUrl(d['poster_path'] as String?),
+      backdrop: TmdbService.backdropUrl(d['backdrop_path'] as String?),
+      seasons: [
+        for (final s in d['seasons'] is List ? d['seasons'] as List : const [])
+          if (s is Map) Map<String, dynamic>.from(s),
+      ],
+    );
+  }
 }
 
 class TmdbGenre {

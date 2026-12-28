@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/models/models.dart';
 import '../data/sources/trakt_service.dart';
+import '../state/archive.dart';
 import '../state/providers.dart';
 import '../shared/title_utils.dart';
 import 'aurora_providers.dart';
@@ -114,6 +115,10 @@ void openAuroraItem(
       ref.invalidate(recentlyWatchedProvider);
       ref.invalidate(watchedIdsProvider);
       ref.invalidate(progressFractionsProvider);
+      // The finale may just have been watched.
+      if (isShow) {
+        unawaited(ref.read(archiveServiceProvider).evaluate(item.name));
+      }
     } catch (_) {/* screen disposed — nothing to refresh */}
     // Leaving: push anything watched here up first, then re-read — so
     // Continue Watching reflects this session immediately rather than at the

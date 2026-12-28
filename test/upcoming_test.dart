@@ -3,9 +3,13 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lumen/aurora/aurora_theme.dart';
 import 'package:lumen/aurora/screens/aurora_upcoming.dart';
+import 'package:lumen/aurora/widgets/aurora_shelf.dart';
+import 'package:lumen/aurora/widgets/aurora_upcoming_card.dart';
 import 'package:lumen/data/db/app_database.dart';
 import 'package:lumen/data/repositories/library_repository.dart';
+import 'package:lumen/data/sources/tmdb_service.dart';
 import 'package:lumen/data/sources/trakt_service.dart';
 import 'package:lumen/state/connectivity.dart';
 import 'package:lumen/state/providers.dart';
@@ -180,6 +184,69 @@ void main() {
     });
   });
 
+  group('from TMDB', () {
+    Map<String, dynamic> tv(
+            {Object? last, Object? next, List<Object> seasons = const []}) =>
+        {
+          'id': 9,
+          'name': 'The Show',
+          'status': 'Returning Series',
+          'last_episode_to_air': last,
+          'next_episode_to_air': next,
+          'seasons': seasons,
+        };
+    Map<String, Object?> e(int s, int n, String d) => {
+          'season_number': s,
+          'episode_number': n,
+          'air_date': d,
+          'name': 'Name $n',
+        };
+
+    test("today's episode, the next one, the rest of the season and beyond",
+        () {
+      final got = scheduleFrom(
+          ShowAirStatus.fromJson(tv(
+            last: e(2, 3, '2026-12-28'),
+            next: e(2, 4, '2027-01-04'),
+            seasons: [
+              {'season_number': 0, 'air_date': null},
+              {'season_number': 2, 'air_date': '2026-12-14'},
+              {'season_number': 3, 'air_date': null},
+            ],
+          )),
+          const [
+            TmdbEpisode(number: 2, name: 'Old', airDate: '2026-12-21'),
+            TmdbEpisode(number: 4, name: 'Four', airDate: '2027-01-04'),
+            TmdbEpisode(number: 5, name: 'Five', airDate: '2027-01-11'),
+            TmdbEpisode(number: 6, name: 'Six'),
+          ],
+          today);
+      expect([for (final x in got.episodes) x.episode], [3, 4, 5]);
+      expect(got.undatedSeason, 3);
+    });
+
+    test('a dated new season stands in for its premiere', () {
+      final got = scheduleFrom(
+          ShowAirStatus.fromJson(tv(last: e(1, 8, '2025-01-01'), seasons: [
+            {'season_number': 2, 'air_date': '2027-03-01'},
+          ])),
+          const [],
+          today);
+      expect(got.episodes.single.season, 2);
+      expect(got.episodes.single.date, DateTime(2027, 3, 1));
+      expect(got.undatedSeason, isNull);
+    });
+
+    test('nothing announced is an empty schedule, not a missing one', () {
+      final got = scheduleFrom(
+          ShowAirStatus.fromJson(tv(last: e(1, 8, '2025-01-01'))),
+          const [],
+          today);
+      expect(got.episodes, isEmpty);
+      expect(got.undatedSeason, isNull);
+    });
+  });
+
   group('refresh', () {
     late Directory dir;
     late LibraryRepository repo;
@@ -239,6 +306,32 @@ void main() {
       expect(stored['show:broken']!.checkedAt, old,
           reason: 'a failed check is not a successful empty one');
     });
+  });
+
+  testWidgets('a rail card fits the height the rail gives it', (tester) async {
+    final entries = buildUpcoming([show('Severance')], {
+      'show:severance': sched('Severance', [ep(3, 1, '2026-12-28', 'Hello')]),
+    }, today);
+    for (final width in const [196.0, 300.0]) {
+      await tester.pumpWidget(ProviderScope(
+        overrides: [upcomingClockProvider.overrideWithValue(() => today)],
+        child: MaterialApp(
+          theme: Aurora.theme(),
+          home: Scaffold(
+            body: AuroraShelf<UpcomingEntry>(
+              title: 'Upcoming Episodes',
+              items: entries,
+              rowHeight: AuroraUpcomingCard.rowHeight(width),
+              itemBuilder: (_, e, __) =>
+                  AuroraUpcomingCard(entry: e, width: width),
+            ),
+          ),
+        ),
+      ));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(find.text('S3 E1 · Hello'), findsOneWidget);
+    }
   });
 
   testWidgets('the page groups by day and labels archived shows',

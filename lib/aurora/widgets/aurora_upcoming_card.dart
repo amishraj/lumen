@@ -55,7 +55,7 @@ class AuroraUpcomingCard extends ConsumerWidget {
   final UpcomingEntry entry;
   final double width;
 
-  static double rowHeight(double width) => width * 9 / 16 + 52;
+  static double rowHeight(double width) => width * 9 / 16 + 64;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
