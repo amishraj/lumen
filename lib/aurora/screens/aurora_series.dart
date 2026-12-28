@@ -8,6 +8,7 @@ import '../../data/repositories/library_repository.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/tmdb_service.dart';
 import '../../data/sources/trakt_service.dart';
+import '../../state/archive.dart';
 import '../../state/detail_bundle.dart';
 import '../../state/providers.dart';
 import '../../shared/title_keys.dart';
@@ -287,6 +288,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
       ref.invalidate(recentlyWatchedProvider);
       ref.invalidate(watchedIdsProvider);
       ref.invalidate(progressFractionsProvider);
+      unawaited(ref.read(archiveServiceProvider).evaluate(widget.series.name));
     }
   }
 
@@ -372,10 +374,54 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
         ref.invalidate(continueWatchingProvider);
         ref.invalidate(recentlyWatchedProvider);
         ref.invalidate(watchedIdsProvider);
+        final archive = ref.read(archiveServiceProvider);
+        final archived = ref
+                .read(archiveProvider)
+                .valueOrNull
+                ?.shows
+                .containsKey(showProgressKey(_showTitle)) ??
+            false;
+        // Clearing episodes of an archived show says it isn't finished.
+        if (!target && archived) await archive.unarchiveShow(_showTitle);
+        unawaited(archive.evaluate(widget.series.name));
       }
     } finally {
       if (mounted) setState(() => _markingSeason = false);
     }
+  }
+
+  bool _watchArchived() {
+    final key = showProgressKey(_showTitle);
+    return ref.watch(archiveProvider
+        .select((v) => v.valueOrNull?.shows.containsKey(key) ?? false));
+  }
+
+  /// Archive or un-archive by hand. Changes no episode's history, so unlike
+  /// the watched editor it needs no mode to protect it.
+  Future<void> _toggleArchived(bool archived, List<Episode> eps) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final service = ref.read(archiveServiceProvider);
+    final String message;
+    if (archived) {
+      await service.unarchiveShow(_showTitle);
+      message = 'Moved out of your Archive.';
+    } else {
+      final knownLast = eps.fold(0, (int m, e) {
+        final o = episodeOrdinal(e.season, e.episode);
+        return o > m ? o : m;
+      });
+      final returns = await service.archiveShow(widget.series.name,
+          knownLast: knownLast);
+      message = returns
+          ? 'Archived. It comes back when new episodes air.'
+          : 'Archived. It stays there until you take it out.';
+    }
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(
+        backgroundColor: Aurora.bgRaised,
+        content: Text(message, style: const TextStyle(color: Aurora.text)),
+      ));
   }
 
   /// The next episode to watch: an in-progress one (latest touched) first, else
@@ -420,8 +466,9 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
     final info = bundle?.omdb;
     final banner = tmdbShow?.backdrop ?? widget.series.logo;
     final overview = info?.plot ?? tmdbShow?.overview;
-    final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    final isFav = widget.series.id != null && favs.contains(widget.series.id);
+    final isFav = watchInMyList(ref, widget.series);
+
+    final archived = _watchArchived();
 
     final seasonMeta = ref
         .watch(tmdbSeasonProvider((title: _showTitle, season: _season)))
@@ -492,7 +539,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Eyebrow('Series'),
+                            Eyebrow(archived ? 'Series · Archived' : 'Series'),
                             const SizedBox(height: 8),
                             Text(_showTitle,
                                 maxLines: 2,
@@ -679,6 +726,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
           ),
         );
 
+    final archived = _watchArchived();
     final compact = Aurora.isCompact(context);
     // A compact row draws its own 6px touch inset (so the focus/press wash
     // isn't flush against the text), so the sliver gives back the same 6 —
@@ -716,12 +764,22 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
                     )
                   // View mode carries no mutating control at all. This only
                   // changes what a tap MEANS; it cannot change any history.
-                  : AuroraPillButton(
-                      label: 'Edit watched',
-                      icon: Icons.checklist_rounded,
-                      compact: true,
-                      onPressed: () => setState(() => _editingWatched = true),
-                    ),
+                  : Wrap(spacing: 10, runSpacing: 10, children: [
+                      AuroraPillButton(
+                        label: 'Edit watched',
+                        icon: Icons.checklist_rounded,
+                        compact: true,
+                        onPressed: () => setState(() => _editingWatched = true),
+                      ),
+                      AuroraPillButton(
+                        label: archived ? 'Archived' : 'Archive',
+                        icon: archived
+                            ? Icons.inventory_2_rounded
+                            : Icons.inventory_2_outlined,
+                        compact: true,
+                        onPressed: () => _toggleArchived(archived, eps),
+                      ),
+                    ]),
               const SizedBox(height: 16),
             ],
           ),

@@ -42,3 +42,9 @@ TitleParts cleanTitle(String raw) {
   final fallback = raw.trim();
   return TitleParts(fallback.isNotEmpty ? fallback : raw, lang);
 }
+
+/// Title keys are lowercase; a card built from one shouldn't read that way.
+String titleCase(String s) => s
+    .split(' ')
+    .map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}')
+    .join(' ');
