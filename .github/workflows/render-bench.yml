@@ -1,0 +1,47 @@
+name: Render bench (temporary)
+on:
+  push:
+    branches: [claude/project-thread-yccqvn]
+jobs:
+  bench:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, flutter-version: "3.47.1", cache: true }
+      - run: flutter pub get
+      - run: flutter build windows --profile -t tool/render_bench.dart
+      - name: Compare
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 500,281
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $br = New-Object System.Drawing.Drawing2D.LinearGradientBrush((New-Object System.Drawing.Rectangle 0,0,500,281),[System.Drawing.Color]::Orange,[System.Drawing.Color]::Navy,45)
+          $g.FillRectangle($br,0,0,500,281); $art="$PWD\art.png"; $bmp.Save($art)
+          $exe = (Get-ChildItem build/windows/x64/runner/Profile/*.exe)[0].FullName
+          $env:FLUTTER_ENGINE_SWITCHES = "1"
+          foreach ($n in 1..3) { foreach ($imp in "true","false") {
+            $env:FLUTTER_ENGINE_SWITCH_1 = "enable-impeller=$imp"
+            $out = "$PWD\r-$imp-$n.json"
+            $t0 = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $p = Start-Process $exe -ArgumentList "`"$out`"","`"$art`"" -PassThru
+            if (-not $p.WaitForExit(90000)) { $p.Kill(); "TIMEOUT $imp $n"; continue }
+            $j = Get-Content $out | ConvertFrom-Json
+            "RESULT n=$n startup_ms=$($j.firstFrameEpochMs - $t0) " + (Get-Content $out)
+          } }
+  checks:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, flutter-version: "3.47.1", cache: true }
+      - run: flutter pub get
+      - run: flutter test integration_test -d windows --dart-define=FIXTURES=$($PWD.Path.Replace('\','/'))/integration_test/fixtures
+      - run: flutter build windows --release
+      - run: ./windows/installer/build.ps1
+      - run: ./windows/installer/verify.ps1
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/ }
