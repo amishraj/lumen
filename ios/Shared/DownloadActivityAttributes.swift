@@ -22,6 +22,10 @@ struct DownloadActivityAttributes: ActivityAttributes {
     /// from the measured speed instead, and corrected at the next wake.
     var projection: ClosedRange<Date>?
 
+    /// The app is off screen. Without a projection that means progress is
+    /// real but unknown here, which must not read as "stuck at zero".
+    var inBackground: Bool
+
     /// Downloads queued behind this one.
     var waiting: Int
   }

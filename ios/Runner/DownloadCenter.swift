@@ -433,7 +433,7 @@ final class DownloadCenter: NSObject {
     let everyone = Set(pending.map(\.key)).union(transfers.keys)
     activity.show(
       item: item, fraction: fraction, projection: projection,
-      waiting: everyone.count - 1, mayStart: !inBackground)
+      waiting: everyone.count - 1, inBackground: inBackground)
   }
 }
 

@@ -1,7 +1,16 @@
 """Files for RunnerTests to download: /<megabytes>/<seconds>/<name>.
 
 Sends that many megabytes over that many seconds, honours Range, and answers
-404 to anything else. Run it before `xcodebuild test`.
+404 to anything else. Run it before the tests, from the repository root:
+
+    python3 ios/RunnerTests/server.py 8099 &
+    flutter build ios --simulator --debug --config-only
+    cd ios && xcodebuild test -workspace Runner.xcworkspace -scheme Runner \\
+      -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \\
+      CODE_SIGN_IDENTITY=-
+
+The build has to be signed, if only to run locally: iOS refuses background
+transfers to an unsigned app.
 """
 import re
 import sys

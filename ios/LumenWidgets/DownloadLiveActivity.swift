@@ -120,7 +120,7 @@ private struct Bar: View {
           } currentValueLabel: {
             EmptyView()
           }
-        } else {
+        } else if !state.inBackground {
           ProgressView(value: state.fraction ?? 0)
         }
       }
@@ -137,6 +137,8 @@ private struct Ring: View {
   var body: some View {
     if state.phase != .downloading || isStale {
       StatusIcon(state: state)
+    } else if state.inBackground, state.projection == nil {
+      Text("\(state.waiting + 1)").font(.caption.weight(.semibold)).monospacedDigit()
     } else {
       Group {
         if let projection = state.projection {
@@ -170,6 +172,8 @@ private struct Footnote: View {
         parts.append("Open Lumen for exact progress")
       } else if state.projection != nil {
         parts.append("Estimated time left")
+      } else if state.inBackground {
+        parts.append("Downloading in the background")
       } else if state.fraction == nil {
         parts.append("Starting")
       }

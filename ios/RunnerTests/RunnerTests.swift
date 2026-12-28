@@ -110,16 +110,3 @@ class RunnerTests: XCTestCase {
     (try? FileManager.default.attributesOfItem(atPath: file(key).path))?[.size] as? Int
   }
 }
-
-extension RunnerTests {
-  func testZLook() {
-    let c = DownloadCenter.shared
-    let mk = { (k: String, o: Int, d: TimeInterval) in
-      (DownloadCenter.Item(key: k, url: "http://127.0.0.1:8099/60/120/\(k).mkv", file: "test_\(k).mkv",
-        title: "Severance", detail: "S1 E\(o + 1) · Good News About Hell", order: o, deferred: d > 0), d)
-    }
-    c.whenLoaded { _ = c.apply([mk("la", 0, 0), mk("lb", 1, 200), mk("lc", 2, 400)], handover: true) }
-    let e = expectation(description: "x"); e.isInverted = true
-    wait(for: [e], timeout: 120)
-  }
-}

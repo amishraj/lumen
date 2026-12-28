@@ -4,10 +4,10 @@ import Foundation
 /// The Live Activity, behind a protocol so `DownloadCenter` can hold one on
 /// iOS versions that have none.
 protocol DownloadActivityPresenting: AnyObject {
-  /// `mayStart` is false in the background, where iOS refuses to start one.
+  /// In the background this only updates; iOS refuses to start one there.
   func show(
     item: DownloadCenter.Item, fraction: Double?, projection: ClosedRange<Date>?,
-    waiting: Int, mayStart: Bool)
+    waiting: Int, inBackground: Bool)
   /// The queue drained. Leaves the outcome on the Lock Screen for a while.
   func end(item: DownloadCenter.Item, failed: Bool)
   /// Nothing is downloading any more; remove it now.
@@ -41,18 +41,18 @@ final class DownloadActivityPresenter: DownloadActivityPresenting {
 
   func show(
     item: DownloadCenter.Item, fraction: Double?, projection: ClosedRange<Date>?,
-    waiting: Int, mayStart: Bool
+    waiting: Int, inBackground: Bool
   ) {
     let state = State(
       phase: .downloading, title: item.title, detail: item.detail,
-      fraction: fraction, projection: projection, waiting: waiting)
+      fraction: fraction, projection: projection, inBackground: inBackground, waiting: waiting)
     // Past this, what is on screen is no longer known to be true.
     let stale = (projection?.upperBound ?? Date()).addingTimeInterval(60)
     let content = ActivityContent(state: state, staleDate: stale)
     enqueue {
       if let activity = Self.running.first {
         await activity.update(content)
-      } else if mayStart, ActivityAuthorizationInfo().areActivitiesEnabled {
+      } else if !inBackground, ActivityAuthorizationInfo().areActivitiesEnabled {
         _ = try? Activity.request(attributes: DownloadActivityAttributes(), content: content)
       }
     }
@@ -61,7 +61,7 @@ final class DownloadActivityPresenter: DownloadActivityPresenting {
   func end(item: DownloadCenter.Item, failed: Bool) {
     let state = State(
       phase: failed ? .failed : .finished, title: item.title, detail: item.detail,
-      fraction: nil, projection: nil, waiting: 0)
+      fraction: nil, projection: nil, inBackground: false, waiting: 0)
     enqueue {
       for activity in Self.running {
         await activity.end(

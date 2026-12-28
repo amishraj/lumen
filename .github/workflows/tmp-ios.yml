@@ -35,23 +35,8 @@ jobs:
       - name: test
         timeout-minutes: 8
         run: |
-          cd ios; xcodebuild test-without-building -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd -parallel-testing-enabled NO -skip-testing:RunnerTests/RunnerTests/testZLook 2>&1 | tee /tmp/test.log | grep -E --line-buffered 'Test Case|error:|TEST|\*\*'
+          cd ios; xcodebuild test-without-building -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd -parallel-testing-enabled NO 2>&1 | tee /tmp/test.log | grep -E --line-buffered 'Test Case|error:|TEST|\*\*'
           exit ${PIPESTATUS[0]}
-      - name: look
-        if: always()
-        timeout-minutes: 6
-        run: |
-          (cd ios; nohup xcodebuild test-without-building -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd -parallel-testing-enabled NO -only-testing:RunnerTests/RunnerTests/testZLook > /tmp/look.log 2>&1 &)
-          for i in $(seq 60); do grep -q 'testZLook.*started' /tmp/look.log && break; sleep 2; done
-          sleep 15; xcrun simctl io $UDID screenshot shots/1-app.png
-          xcrun simctl launch $UDID com.apple.Preferences; sleep 5; xcrun simctl io $UDID screenshot shots/2-away.png
-          sleep 25; xcrun simctl io $UDID screenshot shots/3-later.png
-          open -a Simulator; sleep 12
-          osascript -e 'tell application "Simulator" to activate' -e 'delay 2' -e 'tell application "System Events" to keystroke "l" using command down' || true
-          sleep 4; xcrun simctl io $UDID screenshot shots/4-lock.png
-          sleep 12; xcrun simctl io $UDID screenshot shots/5-lock-later.png
-          xcrun simctl spawn $UDID log show --last 2m --predicate 'process == "Runner" OR eventMessage CONTAINS "lumen"' --style compact 2>/dev/null | grep -iE 'activity|download' | tail -60 > shots/log.txt
-          tail -15 /tmp/look.log
       - run: cp /tmp/*.log shots/
         if: always()
       - uses: actions/upload-artifact@v4
