@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/models/models.dart';
 import '../../state/downloads.dart';
 import '../../state/providers.dart';
+import '../../state/title_art.dart';
 import '../../shared/title_utils.dart';
 import '../aurora_focus.dart';
 import '../aurora_theme.dart';
@@ -199,6 +200,9 @@ class AuroraWideCard extends ConsumerWidget {
               height: h,
               radius: 0,
               fallbackText: parts.title,
+              onMissing: item.kind == StreamKind.live
+                  ? null
+                  : (_) => _TitleArt(item: item, width: width, height: h),
             ),
             const DecoratedBox(
               decoration: BoxDecoration(
@@ -273,6 +277,32 @@ class AuroraWideCard extends ConsumerWidget {
           ]),
         ),
       ),
+    );
+  }
+}
+
+/// What a wide card draws when its item has no artwork of its own: a title
+/// the IPTV library doesn't carry (debrid-only) or whose logo link is dead.
+class _TitleArt extends ConsumerWidget {
+  const _TitleArt(
+      {required this.item, required this.width, required this.height});
+
+  final StreamItem item;
+  final double width;
+  final double height;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // The raw name, exactly as the title page asks — so both read one cached
+    // record and show one picture.
+    final art = ref.watch(titleArtProvider(
+        (title: item.name, isShow: item.kind == StreamKind.series)));
+    return AuroraImage(
+      url: art.valueOrNull,
+      width: width,
+      height: height,
+      radius: 0,
+      fallbackText: cleanTitle(item.name).title,
     );
   }
 }

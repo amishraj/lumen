@@ -19,6 +19,7 @@ class AuroraImage extends StatelessWidget {
     this.fit = BoxFit.cover,
     this.alignment = Alignment.center,
     this.fallbackText,
+    this.onMissing,
   });
 
   final String? url;
@@ -32,12 +33,17 @@ class AuroraImage extends StatelessWidget {
   final Alignment alignment;
   final String? fallbackText;
 
+  /// Drawn instead of the lettered tile when [url] is empty or fails to load.
+  final WidgetBuilder? onMissing;
+
   @override
   Widget build(BuildContext context) {
     final fallback = _Fallback(
         width: width, height: height, radius: radius, text: fallbackText);
     final loading = _Loading(width: width, height: height, radius: radius);
-    if (url == null || url!.isEmpty) return fallback;
+    if (url == null || url!.isEmpty) {
+      return onMissing?.call(context) ?? fallback;
+    }
     final media = MediaQuery.of(context);
     final dpr = media.devicePixelRatio;
     // `width` is often `double.infinity` (a fill-the-Stack banner). Rounding
@@ -57,7 +63,7 @@ class AuroraImage extends StatelessWidget {
       memCacheWidth: (decodeW * dpr).round(),
       fadeInDuration: const Duration(milliseconds: 220),
       placeholder: (_, __) => loading,
-      errorWidget: (_, __, ___) => fallback,
+      errorWidget: (context, _, __) => onMissing?.call(context) ?? fallback,
     );
     // A zero radius is not a cheap clip, it is a pointless one: the clip layer
     // is pushed and the rasteriser honours it regardless of the rounding being

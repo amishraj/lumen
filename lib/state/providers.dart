@@ -562,6 +562,17 @@ final continueWatchingProvider = FutureProvider<List<StreamItem>>((ref) async {
     if (!inProgress && !recentFinish) return;
     if (p.updatedAt > (byShow[title] ?? -1)) byShow[title] = p.updatedAt;
   });
+  // Artwork the library gave these titles last time. The index takes seconds to
+  // build on a big library, and without this every launch drew the row with
+  // no thumbnails (or a different picture) until it landed.
+  final artKey = 'home:snap:$plId:cw_art';
+  final artRaw = await repo.getSetting(artKey);
+  var lastArt = const <String, String>{};
+  try {
+    if (artRaw != null) {
+      lastArt = Map<String, String>.from(jsonDecode(artRaw) as Map);
+    }
+  } catch (_) {/* corrupt — rewritten below */}
   // ep_key titles are stored lowercase; title-case the synthetic fallback so
   // the card doesn't read as "breaking bad" while the index is still building.
   String titleCase(String s) => s
@@ -576,6 +587,7 @@ final continueWatchingProvider = FutureProvider<List<StreamItem>>((ref) async {
                 playlistId: plId,
                 kind: StreamKind.series,
                 name: titleCase(e.key),
+                logo: idx == null ? lastArt[e.key] : null,
                 url: ''),
         e.value,
       ),
@@ -588,10 +600,22 @@ final continueWatchingProvider = FutureProvider<List<StreamItem>>((ref) async {
                 playlistId: plId,
                 kind: StreamKind.movie,
                 name: titleCase(e.key),
+                logo: idx == null ? lastArt['movie:${e.key}'] : null,
                 url: ''),
         e.value,
       ),
   ];
+  if (idx != null) {
+    final art = jsonEncode({
+      for (final (i, title) in byShow.keys.indexed)
+        if (showEntries[i].$1.logo?.isNotEmpty ?? false)
+          title: showEntries[i].$1.logo,
+      for (final (i, title) in byMovie.keys.indexed)
+        if (movieEntries[i].$1.logo?.isNotEmpty ?? false)
+          'movie:$title': movieEntries[i].$1.logo,
+    });
+    if (art != artRaw) await repo.setSetting(artKey, art);
+  }
 
   final combined = <(StreamItem, int)>[
     for (final m in localMovies) (m, m.id != null ? (ts[m.id] ?? 0) : 0),

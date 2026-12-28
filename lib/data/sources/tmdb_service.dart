@@ -114,13 +114,14 @@ class TmdbService {
     Map<String, dynamic> query = const {},
     Duration? ttl,
   }) async {
-    final k = await key();
-    if (k == null || k.isEmpty) return null;
+    if (!await enabled) return null;
 
     final cached = await _repo.getSetting(cacheKey);
+    dynamic stale;
     if (cached != null && cached.isNotEmpty) {
       try {
         final wrap = jsonDecode(cached) as Map<String, dynamic>;
+        stale = wrap['v'];
         final at = wrap['at'] as int? ?? 0;
         final fresh = ttl == null ||
             DateTime.now().millisecondsSinceEpoch - at < ttl.inMilliseconds;
@@ -149,7 +150,8 @@ class TmdbService {
         return data;
       }
     } catch (_) {/* network hiccup — don't cache */}
-    return null;
+    // Yesterday's list beats an empty row.
+    return stale;
   }
 
   List<TmdbItem> _parseResults(dynamic data, {bool? forceShow}) {
@@ -270,8 +272,7 @@ class TmdbService {
   /// current-year film outranks a decades-old namesake without the user
   /// typing a year. Interleaved movie/show, artwork-only, session-cached.
   Future<List<TmdbItem>> searchTitles(String query, {int limit = 40}) async {
-    final k = await key();
-    if (k == null || k.isEmpty) return [];
+    if (!await enabled) return [];
     final q = query.trim();
     if (q.length < 2) return [];
     final ql = q.toLowerCase();
@@ -388,8 +389,7 @@ class TmdbService {
   /// Full detail for a title (overview, genres, runtime, cast, art). Cached
   /// permanently per title so each is fetched at most once.
   Future<TmdbInfo?> lookup(String rawTitle, {bool isShow = false}) async {
-    final k = await key();
-    if (k == null || k.isEmpty) return null;
+    if (!await enabled) return null;
     final (title, year) = _clean(rawTitle);
     if (title.isEmpty) return null;
 
@@ -397,12 +397,37 @@ class TmdbService {
     final cacheKey = 'tmdb:detail:$type:${title.toLowerCase()}|${year ?? ''}';
     final cached = await _repo.getSetting(cacheKey);
     if (cached != null) {
-      if (cached == '0') return null; // cached miss
       try {
-        return TmdbInfo.fromJson(
-            jsonDecode(cached) as Map<String, dynamic>, isShow);
+        final d = jsonDecode(cached);
+        // A bare `0` (builds up to 2.4.0) was also written when TMDB merely
+        // refused the request, so it is asked again once.
+        if (d is Map<String, dynamic>) {
+          final missedAt = d['miss'] as int?;
+          if (missedAt == null) return TmdbInfo.fromJson(d, isShow);
+          final age = DateTime.now().millisecondsSinceEpoch - missedAt;
+          if (age < _missTtl.inMilliseconds) return null;
+        }
       } catch (_) {/* refetch */}
     }
+
+    // A card and the title page can want the same record at the same moment.
+    return _lookups[cacheKey] ??=
+        _fetchDetail(cacheKey, type, title, year, isShow)
+            // Block body: returning the removed future would await itself.
+            .whenComplete(() {
+      _lookups.remove(cacheKey);
+    });
+  }
+
+  /// How long "TMDB doesn't know this title" is believed. New shows get added.
+  static const _missTtl = Duration(days: 7);
+
+  final _lookups = <String, Future<TmdbInfo?>>{};
+
+  Future<TmdbInfo?> _fetchDetail(String cacheKey, String type, String title,
+      int? year, bool isShow) async {
+    Future<void> rememberMiss() => _repo.setSetting(cacheKey,
+        jsonEncode({'miss': DateTime.now().millisecondsSinceEpoch}));
 
     try {
       final (q, opts) = await _auth();
@@ -415,6 +440,9 @@ class TmdbService {
                 (isShow ? 'first_air_date_year' : 'year'): '$year',
             },
             options: opts);
+        // Rate-limited or unauthorised is not "no such title": throw, so the
+        // catch below leaves it uncached and the next visit asks again.
+        if (res.statusCode != 200) throw StateError('HTTP ${res.statusCode}');
         final sd = res.data is String ? jsonDecode(res.data) : res.data;
         final r = sd is Map ? sd['results'] : null;
         return r is List ? r : null;
@@ -428,7 +456,7 @@ class TmdbService {
         results = await runSearch(withYear: false);
       }
       if (results == null || results.isEmpty) {
-        await _repo.setSetting(cacheKey, '0');
+        await rememberMiss();
         return null;
       }
       final id = (results.first as Map)['id'];
@@ -441,7 +469,7 @@ class TmdbService {
         await _repo.setSetting(cacheKey, jsonEncode(dd));
         return TmdbInfo.fromJson(Map<String, dynamic>.from(dd), isShow);
       }
-      await _repo.setSetting(cacheKey, '0');
+      if (det.statusCode == 404) await rememberMiss();
     } catch (_) {/* network hiccup — don't cache */}
     return null;
   }
