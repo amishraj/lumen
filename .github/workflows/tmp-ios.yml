@@ -7,7 +7,7 @@ jobs:
   sim:
     strategy:
       fail-fast: false
-      matrix: {os: [macos-15-intel, macos-15, macos-26]}
+      matrix: {os: [macos-15-intel, macos-26]}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -27,8 +27,9 @@ jobs:
       - name: build
         timeout-minutes: 20
         run: |
-          cd ios; xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES > /tmp/build.log 2>&1 || (grep -E 'error' /tmp/build.log; tail -30 /tmp/build.log; exit 1)
+          cd ios; xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd CODE_SIGN_IDENTITY=- AD_HOC_CODE_SIGNING_ALLOWED=YES ONLY_ACTIVE_ARCH=YES > /tmp/build.log 2>&1 || (grep -E 'error' /tmp/build.log; tail -30 /tmp/build.log; exit 1)
           grep -E 'warning: ' /tmp/build.log | grep -E 'Download|LumenWidgets' || true
+      - run: codesign -d --entitlements - -v /tmp/dd/Build/Products/Debug-iphonesimulator/Runner.app 2>&1 | head -20
       - run: xcrun simctl bootstatus $UDID | tail -3
         timeout-minutes: 8
       - name: test
