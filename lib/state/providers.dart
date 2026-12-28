@@ -11,6 +11,7 @@ import '../data/sources/realdebrid_service.dart';
 import '../data/sources/tmdb_service.dart';
 import '../data/sources/trakt_service.dart';
 import '../data/title_index.dart';
+import '../shared/title_utils.dart';
 import 'archive.dart';
 
 /// Database + repository singletons.
@@ -810,6 +811,14 @@ final watchedIdsProvider = FutureProvider<Set<int>>((ref) async {
         final favKeys = await repo.favoriteKeys();
         for (final w in (await svc.watchedMovies()).take(1000)) {
           final hit = idx.match(w.title, kind: StreamKind.movie);
+          // Watched takes a film out of My List, so having seen the 1984
+          // "Dune" must not count for a library that only has the 2021 one.
+          if (hit != null &&
+              !idx
+                  .matches(w.title, kind: StreamKind.movie)
+                  .any((m) => yearsAgree(statedYear(m.name), w.year))) {
+            continue;
+          }
           if (hit?.id != null) {
             if (!local.contains(hit!.id)) {
               toMark[movieProgressKey(hit.name)] = w.watchedAt;

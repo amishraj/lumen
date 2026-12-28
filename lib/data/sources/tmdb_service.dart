@@ -113,6 +113,7 @@ class TmdbService {
     String path, {
     Map<String, dynamic> query = const {},
     Duration? ttl,
+    bool orStale = true,
   }) async {
     if (!await enabled) return null;
 
@@ -151,7 +152,7 @@ class TmdbService {
       }
     } catch (_) {/* network hiccup — don't cache */}
     // Yesterday's list beats an empty row.
-    return stale;
+    return orStale ? stale : null;
   }
 
   List<TmdbItem> _parseResults(dynamic data, {bool? forceShow}) {
@@ -540,7 +541,7 @@ class TmdbService {
     final id = (await lookup(showTitle, isShow: true))?.tmdbId;
     if (id == null) return null;
     final data = await _cachedGet('tmdb:air:$id', '/tv/$id',
-        ttl: const Duration(hours: 12));
+        ttl: const Duration(hours: 12), orStale: false);
     return data is Map
         ? ShowAirStatus.fromJson(Map<String, dynamic>.from(data))
         : null;

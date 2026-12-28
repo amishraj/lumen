@@ -100,18 +100,21 @@ class _SmoothScrollPosition extends ScrollPositionWithSingleContext {
 /// dropped frame is made up for rather than stretching the glide.
 class _WheelGlideActivity extends ScrollActivity {
   _WheelGlideActivity(
-    this._position, {
+    _SmoothScrollPosition super.position, {
     required this.target,
     required Duration settle,
     required TickerProvider vsync,
   })  : // e^-4 ≈ 2% of the distance left after [settle].
-        _tau = settle.inMicroseconds / 4,
-        super(_position) {
+        _tau = settle.inMicroseconds / 4 {
     _ticker = vsync.createTicker(_tick)..start();
   }
 
   double target;
-  final _SmoothScrollPosition _position;
+
+  /// Read through [delegate], never captured: a window resize or display change
+  /// mid-glide hands this activity to a new position object.
+  _SmoothScrollPosition get _position => delegate as _SmoothScrollPosition;
+
   final double _tau;
   late final Ticker _ticker;
   Duration _last = Duration.zero;

@@ -777,11 +777,14 @@ class TraktService {
         }
         return status >= 500 ? _opOffline : _opRetry;
       case 'history_remove': // movies only: episodes go through 'episodes'
-        final ids = await idsFor(title, year: year);
-        if (ids == null) return _opRetry;
+        // Deleting plays can't be undone, so this never trusts a title search:
+        // only a film that is really in the history, and unmistakably this one.
+        final found = await _watchedMovieIds(title, year);
+        if (found == null) return _opOffline;
+        if (found.length != 1) return _opDone; // not there, or can't tell which
         final status = await _authPostStatus('$_api/sync/history/remove', {
           'movies': [
-            {'ids': ids}
+            {'ids': found.single}
           ]
         });
         if (status == null || status >= 500) return _opOffline;
@@ -1143,6 +1146,31 @@ class TraktService {
       return out;
     } catch (_) {
       return [];
+    }
+  }
+
+  /// Ids of every film in the live Trakt history called [title], narrowed by
+  /// [year] when it is known. Null when the history couldn't be read.
+  Future<List<Map<String, dynamic>>?> _watchedMovieIds(
+      String title, int? year) async {
+    try {
+      final want = titleKey(title);
+      if (want.isEmpty) return [];
+      final res = await _authGet('$_api/sync/watched/movies',
+          queryParameters: {'limit': '1000'});
+      final list = res.statusCode == 200 ? _json(res) : null;
+      if (list is! List) return null;
+      return [
+        for (final e in list)
+          if (e is Map && e['movie'] is Map)
+            if (e['movie'] case final Map m)
+              if (m['ids'] is Map &&
+                  titleKey('${m['title']}') == want &&
+                  yearsAgree(year, (m['year'] as num?)?.toInt()))
+                Map<String, dynamic>.from(m['ids'] as Map),
+      ];
+    } catch (_) {
+      return null;
     }
   }
 
@@ -1675,11 +1703,14 @@ class TraktService {
 
   /// Mark (or un-mark) a movie watched on Trakt. Never blocks the local
   /// toggle; a write that can't be sent now is queued.
-  Future<void> setMovieWatched(String title, {required bool watched}) async {
+  /// [year] keeps a remake apart from the original.
+  Future<void> setMovieWatched(String title,
+      {int? year, required bool watched}) async {
     if (!await isConnected()) return;
     final op = <String, dynamic>{
       'op': watched ? 'history_add' : 'history_remove',
       'title': title,
+      if (year != null) 'year': year,
       'isShow': false,
       if (watched) 'watched_at': DateTime.now().toUtc().toIso8601String(),
     };

@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lumen/data/db/app_database.dart';
@@ -38,6 +40,51 @@ class _FakeTmdb extends TmdbService {
   Future<bool> get enabled async => true;
   @override
   Future<ShowAirStatus?> airStatus(String showTitle) async => air;
+}
+
+/// A Trakt whose watched history is [history]. Search always answers with the
+/// wrong film, which is what a bare title search does for a remake.
+class _Trakt implements HttpClientAdapter {
+  _Trakt(this.history);
+  final List<({String title, int year, int id})> history;
+  final removed = <Object?>[];
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions o, Stream<Uint8List>? _,
+      Future<void>? __) async {
+    Object body = const [];
+    if (o.path.contains('/search/')) {
+      body = [
+        {
+          'movie': {
+            'title': 'x',
+            'ids': {'trakt': 999}
+          }
+        }
+      ];
+    } else if (o.path.contains('/sync/watched/movies')) {
+      body = [
+        for (final h in history)
+          {
+            'last_watched_at': '2020-01-01T00:00:00.000Z',
+            'movie': {
+              'title': h.title,
+              'year': h.year,
+              'ids': {'trakt': h.id}
+            }
+          }
+      ];
+    } else if (o.path.contains('/sync/history/remove')) {
+      final sent = jsonDecode('${o.data}') as Map;
+      removed.addAll([for (final m in sent['movies']) m['ids']['trakt']]);
+    }
+    return ResponseBody.fromString(jsonEncode(body), 200, headers: {
+      'content-type': ['application/json']
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
 
 void main() {
@@ -314,5 +361,56 @@ void main() {
       ];
       expect(ops, ['history_remove']);
     });
+
+    Future<(TraktService, _Trakt)> trakt(
+        List<({String title, int year, int id})> history) async {
+      await repo.setSetting('trakt_access_token', 'T');
+      await repo.setSetting('trakt_refresh_token', 'R');
+      final http = _Trakt(history);
+      return (TraktService(repo)..debugHttpAdapter = http, http);
+    }
+
+    const dunes = [
+      (title: 'Dune', year: 1984, id: 1),
+      (title: 'Dune', year: 2021, id: 2),
+    ];
+
+    test('un-watching removes that film from Trakt, never a namesake',
+        () async {
+      final (svc, http) = await trakt(dunes);
+      await svc.setMovieWatched('Dune', year: 2021, watched: false);
+      expect(http.removed, [2]);
+      // No year to go on: leave both rather than guess.
+      await svc.setMovieWatched('Dune', watched: false);
+      expect(http.removed, [2]);
+      // Not in the history at all, though search would offer something.
+      await svc.setMovieWatched('Arrival', watched: false);
+      expect(http.removed, [2]);
+      expect(await repo.db.outboxAll(), isEmpty);
+    });
+
+    for (final (year, leaves) in [(1996, false), (2016, true)]) {
+      test('Trakt history of a $year film ${leaves ? 'archives' : 'spares'} '
+          'the 2016 one', () async {
+        final (svc, _) = await trakt([(title: 'Arrival', year: year, id: 5)]);
+        final index = await TitleIndex.build(playlist.id!,
+            await repo.vodItemsStream(playlist.id!).toList());
+        final c2 = ProviderContainer(overrides: [
+          repositoryProvider.overrideWith((ref) => repo),
+          activePlaylistProvider.overrideWith((ref) => playlist),
+          titleIndexProvider.overrideWith((ref) => index),
+          traktServiceProvider.overrideWith((ref) => svc),
+        ]);
+        addTearDown(c2.dispose);
+        c2.listen(watchedIdsProvider, (_, __) {});
+        // The reconcile runs behind the first read and stamps this when done.
+        for (var i = 0; i < 100; i++) {
+          if (await repo.getSetting('trakt_watched_sync_at') != null) break;
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(await repo.getSetting('trakt_watched_sync_at'), isNotNull);
+        expect(await repo.db.archiveRows(), leaves ? hasLength(1) : isEmpty);
+      });
+    }
   });
 }

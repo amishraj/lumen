@@ -14,6 +14,7 @@ import '../../data/sources/opensubtitles_service.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/tmdb_service.dart';
 import '../../data/sources/trakt_service.dart';
+import '../../state/archive.dart';
 import '../../state/connectivity.dart';
 import '../../state/live_quality.dart';
 import '../../state/downloads.dart';
@@ -1375,7 +1376,11 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
   Future<void> _toggleFavorite() async {
     if (_current.id == null) return;
     final favs = ref.read(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    await setFavorite(ref, _current, !favs.contains(_current.id));
+    final off = ref.read(archiveProvider).valueOrNull?.offMyList ?? const {};
+    // Same answer the heart shows: finished titles are out of the list.
+    final inList =
+        favs.contains(_current.id) && !off.contains(favKeyForItem(_current));
+    await setFavorite(ref, _current, !inList);
   }
 
   /// In-player source switch (IPTV ↔ Real-Debrid), keeping the position.
@@ -1596,8 +1601,7 @@ class _AuroraPlayerScreenState extends ConsumerState<AuroraPlayerScreen>
 
   @override
   Widget build(BuildContext context) {
-    final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    final isFav = _current.id != null && favs.contains(_current.id);
+    final isFav = _current.id != null && watchInMyList(ref, _current);
     final rdOn = ref.watch(rdEnabledProvider).valueOrNull ?? false;
     final showSpinner = _buffering && !_reconnecting && _error == null;
     final panelOpen = _panel != _Panel.none;

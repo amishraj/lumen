@@ -380,7 +380,8 @@ class ArchiveService {
     unawaited(() async {
       try {
         final trakt = await _ref.read(traktServiceProvider.future);
-        await trakt.setMovieWatched(title, watched: watched);
+        await trakt.setMovieWatched(title,
+            year: statedYear(movie.name), watched: watched);
       } catch (_) {/* queued by the service when it matters */}
     }());
   }

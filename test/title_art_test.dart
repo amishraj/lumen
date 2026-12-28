@@ -177,6 +177,16 @@ void main() {
       expect(await svc.popular(show: true), hasLength(1));
     });
 
+    test('an expired air date is "unknown", not still true', () async {
+      final svc = TmdbService(repo);
+      await svc.lookup('Severance', isShow: true);
+      expect(await svc.airStatus('Severance'), isNotNull);
+      final row = jsonDecode((await repo.getSetting('tmdb:air:1'))!) as Map;
+      await repo.setSetting('tmdb:air:1', jsonEncode({...row, 'at': 0}));
+      status = 429;
+      expect(await svc.airStatus('Severance'), isNull);
+    });
+
     test('Continue Watching keeps library art while the index is building',
         () async {
       const pl = Playlist(

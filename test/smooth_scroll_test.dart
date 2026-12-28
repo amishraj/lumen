@@ -79,4 +79,28 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.offset, 5000);
   });
+
+  testWidgets('a display change mid-glide does not strand it', (tester) async {
+    final controller = SmoothScrollController();
+    addTearDown(controller.dispose);
+    Widget list(double dpr) => MaterialApp(
+          home: MediaQuery(
+            data: MediaQueryData(devicePixelRatio: dpr),
+            child: ListView.builder(
+              controller: controller,
+              itemExtent: 100,
+              itemCount: 1000,
+              itemBuilder: (_, i) => Text('$i'),
+            ),
+          ),
+        );
+    await tester.pumpWidget(list(1));
+    await notch(tester, 300);
+    await tester.pump(frame);
+    await tester.pump(frame);
+    await tester.pumpWidget(list(2)); // Scrollable swaps its position object
+    await tester.pumpAndSettle(frame, EnginePhase.sendSemanticsUpdate,
+        const Duration(seconds: 5));
+    expect(controller.offset, 300);
+  });
 }
