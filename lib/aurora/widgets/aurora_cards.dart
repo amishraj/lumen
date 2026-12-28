@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/models.dart';
+import '../../state/archive.dart';
 import '../../state/downloads.dart';
 import '../../state/providers.dart';
 import '../../state/title_art.dart';
@@ -24,7 +25,13 @@ import 'aurora_image.dart';
 
 bool _watched(WidgetRef ref, StreamItem item) {
   final id = item.id;
-  if (id == null) return false;
+  if (id == null) {
+    // No library row (debrid-only): the archive holds these by title.
+    if (item.kind == StreamKind.live) return false;
+    final key = favKeyForItem(item);
+    return ref.watch(archiveProvider
+        .select((v) => v.valueOrNull?.contains(key) ?? false));
+  }
   return ref.watch(
       watchedIdsProvider.select((v) => v.valueOrNull?.contains(id) ?? false));
 }

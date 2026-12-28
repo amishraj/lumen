@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/models/models.dart';
+import '../../state/archive.dart';
 import '../../state/providers.dart';
 import '../aurora_focus.dart';
 import '../aurora_navigation.dart';
 import '../aurora_theme.dart';
+import '../screens/aurora_archive.dart';
 import '../screens/aurora_continue.dart';
 import '../widgets/aurora_cards.dart';
 import '../widgets/aurora_shelf.dart';
@@ -37,11 +39,14 @@ class AuroraMyStuffPage extends ConsumerWidget {
         ref.watch(favoritesByKindProvider(StreamKind.live)).valueOrNull;
     final recent = ref.watch(recentlyWatchedProvider).valueOrNull;
 
+    final archived = ref.watch(archivedItemsProvider).valueOrNull;
+
     final empty = (continueW?.isEmpty ?? false) &&
         (cwExternal?.isEmpty ?? true) &&
         (movies?.isEmpty ?? false) &&
         (shows?.isEmpty ?? false) &&
         (channels?.isEmpty ?? false) &&
+        (archived?.isEmpty ?? true) &&
         (recent?.isEmpty ?? false);
 
     return AuroraNavScrollView(
@@ -146,6 +151,22 @@ class AuroraMyStuffPage extends ConsumerWidget {
                 width: liveW,
                 onTap: () => openAuroraItem(context, ref, it,
                     liveQueue: channels),
+              ),
+            ),
+            AuroraShelf<StreamItem>(
+              title: 'Archive',
+              items: archived?.take(kContinueWatchingRailLimit).toList(),
+              totalCount: archived?.length,
+              hideWhileLoading: true,
+              onMore: (archived != null && archived.isNotEmpty)
+                  ? () => openArchive(context)
+                  : null,
+              rowHeight: wideW * 9 / 16 + 10,
+              skeletonWidth: wideW,
+              itemBuilder: (context, it, i) => AuroraWideCard(
+                item: it,
+                width: wideW,
+                onTap: () => openAuroraItem(context, ref, it),
               ),
             ),
             AuroraShelf<StreamItem>(

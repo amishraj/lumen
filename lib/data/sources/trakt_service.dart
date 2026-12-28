@@ -616,7 +616,8 @@ class TraktService {
   /// Also runs before a queued *watch*: once the episode is finished, a
   /// half-way checkpoint for it is noise, and replaying one after the history
   /// write would put a resume point back on something already watched.
-  Future<void> _dropQueuedCheckpoints(Map<String, dynamic> op) async {
+  Future<void> _dropQueuedCheckpoints(Map<String, dynamic> op,
+      {Set<String> ops = const {'progress'}}) async {
     try {
       for (final row in await _repo.db.outboxAll(limit: 400)) {
         Map<String, dynamic> old;
@@ -625,7 +626,7 @@ class TraktService {
         } catch (_) {
           continue;
         }
-        if (old['op'] != 'progress') continue;
+        if (!ops.contains(old['op'])) continue;
         if (old['title'] != op['title'] ||
             old['season'] != op['season'] ||
             old['episode'] != op['episode']) {
@@ -775,6 +776,18 @@ class TraktService {
           return _opDone;
         }
         return status >= 500 ? _opOffline : _opRetry;
+      case 'history_remove': // movies only: episodes go through 'episodes'
+        final ids = await idsFor(title, year: year);
+        if (ids == null) return _opRetry;
+        final status = await _authPostStatus('$_api/sync/history/remove', {
+          'movies': [
+            {'ids': ids}
+          ]
+        });
+        if (status == null || status >= 500) return _opOffline;
+        if (status < 200 || status >= 300) return _opRetry;
+        await _repo.setSetting('trakt:cache:watched:movies', null);
+        return _opDone;
       case 'season':
         return await _postSeason(title, (op['season'] as num?)?.toInt() ?? 0,
                 watched: op['watched'] == true)
@@ -1122,7 +1135,8 @@ class TraktService {
             out.add(TraktItem(
                 title: '${m['title']}',
                 year: (m['year'] as num?)?.toInt(),
-                type: 'movie'));
+                type: 'movie',
+                watchedAt: _epochMs(e['last_watched_at'])));
           }
         }
       }
@@ -1147,7 +1161,8 @@ class TraktService {
             out.add(TraktItem(
                 title: '${m['title']}',
                 year: (m['year'] as num?)?.toInt(),
-                type: 'show'));
+                type: 'show',
+                watchedAt: _epochMs(e['last_watched_at'])));
           }
         }
       }
@@ -1658,6 +1673,23 @@ class TraktService {
     } catch (_) {/* best effort */}
   }
 
+  /// Mark (or un-mark) a movie watched on Trakt. Never blocks the local
+  /// toggle; a write that can't be sent now is queued.
+  Future<void> setMovieWatched(String title, {required bool watched}) async {
+    if (!await isConnected()) return;
+    final op = <String, dynamic>{
+      'op': watched ? 'history_add' : 'history_remove',
+      'title': title,
+      'isShow': false,
+      if (watched) 'watched_at': DateTime.now().toUtc().toIso8601String(),
+    };
+    // Anything already queued for this film describes a state this tap has
+    // replaced, and would undo it on replay.
+    await _dropQueuedCheckpoints(op,
+        ops: const {'progress', 'history_add', 'history_remove'});
+    if (await _executeOp(op) != _opDone) await _enqueue(op);
+  }
+
   /// Mark (or un-mark) an entire season watched on Trakt for the show matching
   /// [title]. Never blocks the local toggle; a failed write is QUEUED and
   /// replayed on the next flush instead of silently vanishing.
@@ -1975,8 +2007,15 @@ class TraktItem {
   final String title;
   final int? year;
   final String type; // movie | show
-  const TraktItem({required this.title, this.year, required this.type});
+
+  /// When it was last watched, from the watched endpoints. 0 = not given.
+  final int watchedAt;
+  const TraktItem(
+      {required this.title, this.year, required this.type, this.watchedAt = 0});
 }
+
+int _epochMs(Object? iso) =>
+    DateTime.tryParse('${iso ?? ''}')?.millisecondsSinceEpoch ?? 0;
 
 class TraktList {
   final String id;

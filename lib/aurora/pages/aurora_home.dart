@@ -8,6 +8,7 @@ import '../../data/repositories/library_repository.dart';
 import '../../data/sources/realdebrid_service.dart';
 import '../../data/sources/tmdb_service.dart';
 import '../../data/sources/trakt_service.dart';
+import '../../state/archive.dart';
 import '../../state/connectivity.dart';
 import '../../state/detail_bundle.dart';
 import '../../state/downloads.dart';
@@ -307,7 +308,7 @@ class _AuroraHomePageState extends ConsumerState<AuroraHomePage> {
             .take(3)
             .toList();
     final because = ref.watch(tmdbBecauseYouWatchedProvider).valueOrNull;
-    final watchlist = settled(ref.watch(traktWatchlistProvider));
+    final watchlist = settled(ref.watch(visibleTraktWatchlistProvider));
     final cwSplit = ref.watch(continueWatchingSplitProvider).valueOrNull;
     final cwOwn = cwSplit?.own;
     final cwExternal = cwSplit?.external;
@@ -937,10 +938,7 @@ class _BillboardState extends ConsumerState<_Billboard> {
     // One bool, not the whole set: watching favouriteIds whole rebuilt the
     // entire hero — backdrop, scrims, metadata column — every time any
     // favourite anywhere changed.
-    final id = item.id;
-    final isFav = id != null &&
-        ref.watch(favoriteIdsProvider
-            .select((v) => v.valueOrNull?.contains(id) ?? false));
+    final isFav = watchInMyList(ref, item);
     final title = cleanTitle(item.name).title;
     final meta = <String>[
       if (omdb?.year != null && omdb!.year!.isNotEmpty) omdb.year!,
@@ -1206,8 +1204,7 @@ class _CompactHero extends ConsumerWidget {
         ? (bundle?.tmdb?.poster ?? item.logo ?? bundle?.tmdb?.backdrop)
         : (bundle?.tmdb?.backdrop ?? item.logo ?? bundle?.tmdb?.poster);
     final omdb = bundle?.omdb;
-    final favs = ref.watch(favoriteIdsProvider).valueOrNull ?? const <int>{};
-    final isFav = item.id != null && favs.contains(item.id);
+    final isFav = watchInMyList(ref, item);
     final title = cleanTitle(item.name).title;
 
     return Stack(fit: StackFit.expand, children: [

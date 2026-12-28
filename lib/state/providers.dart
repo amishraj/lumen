@@ -5,13 +5,13 @@ import 'package:flutter/foundation.dart' hide Category;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/db/app_database.dart';
-import '../data/db/sync_origin.dart';
 import '../data/models/models.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/sources/realdebrid_service.dart';
 import '../data/sources/tmdb_service.dart';
 import '../data/sources/trakt_service.dart';
 import '../data/title_index.dart';
+import 'archive.dart';
 
 /// Database + repository singletons.
 final databaseProvider =
@@ -528,6 +528,7 @@ final continueWatchingProvider = FutureProvider<List<StreamItem>>((ref) async {
   final plId = pl!.id!;
   ref.watch(cwHiddenRevProvider);
   final hidden = await loadCwHidden(repo);
+  final archive = await ref.watch(archiveProvider.future);
   // valueOrNull: never gate the row on the index build — show entries render
   // as synthetic items first and upgrade to library entries (with art) when
   // the index lands, since watching it re-runs this provider.
@@ -560,6 +561,9 @@ final continueWatchingProvider = FutureProvider<List<StreamItem>>((ref) async {
     if (bar <= 0) return;
     final title = key.substring(0, bar);
     if (!inProgress && !recentFinish) return;
+    // An archived show has nothing "up next" to offer. Being part-way through
+    // an episode again (a rewatch) still counts — see `add` below.
+    if (!inProgress && archive.shows.containsKey('show:$title')) return;
     if (p.updatedAt > (byShow[title] ?? -1)) byShow[title] = p.updatedAt;
   });
   // Artwork the library gave these titles last time. The index takes seconds to
@@ -579,6 +583,12 @@ final continueWatchingProvider = FutureProvider<List<StreamItem>>((ref) async {
       .split(' ')
       .map((w) => w.isEmpty ? w : '${w[0].toUpperCase()}${w.substring(1)}')
       .join(' ');
+  // Archived shows with new episodes: back on the rail even if the last play
+  // was long enough ago that the window above has dropped them.
+  archive.returned.forEach((key, at) {
+    final title = key.substring('show:'.length);
+    if (at > (byShow[title] ?? -1)) byShow[title] = at;
+  });
   final showEntries = <(StreamItem, int)>[
     for (final e in byShow.entries)
       (
@@ -629,6 +639,8 @@ final continueWatchingProvider = FutureProvider<List<StreamItem>>((ref) async {
     final key = cwDismissKey(it);
     final hiddenAt = hidden[key];
     if (hiddenAt != null && at <= hiddenAt) return; // dismissed, no new play
+    final archivedAt = archive.archivedAt(key);
+    if (archivedAt != null && at <= archivedAt) return; // finished
     if (seenKeys.add(key)) result.add(it);
   }
 
@@ -794,24 +806,30 @@ final watchedIdsProvider = FutureProvider<Set<int>>((ref) async {
         if (idx == null) return;
         // Portable keys, derived from the LIBRARY row's name (not Trakt's)
         // so the key matches what the ingest wrote to streams.title_key.
-        final toMark = <String>{};
+        final toMark = <String, int>{};
+        final favKeys = await repo.favoriteKeys();
         for (final w in (await svc.watchedMovies()).take(1000)) {
           final hit = idx.match(w.title, kind: StreamKind.movie);
-          if (hit?.id != null && !local.contains(hit!.id)) {
-            toMark.add(movieProgressKey(hit.name));
+          if (hit?.id != null) {
+            if (!local.contains(hit!.id)) {
+              toMark[movieProgressKey(hit.name)] = w.watchedAt;
+            }
+          } else if (favKeys.contains(movieProgressKey(w.title))) {
+            // On My List without a library row: still has to leave it.
+            toMark[movieProgressKey(w.title)] = w.watchedAt;
           }
         }
         for (final w in (await svc.watchedShows()).take(1000)) {
           final hit = idx.match(w.title, kind: StreamKind.series);
           if (hit?.id != null && !local.contains(hit!.id)) {
-            toMark.add(showProgressKey(hit.name));
+            toMark[showProgressKey(hit.name)] = w.watchedAt;
           }
         }
         // Trakt-derived: never enters the sync outbox (Trakt already reaches
         // every device on the account).
-        await repo.markWatchedMany(toMark, origin: SyncOrigin.trakt);
+        final changed = await repo.db.applyTraktWatched(toMark);
         await repo.setSetting('trakt_watched_sync_at', '$nowMs');
-        if (toMark.isNotEmpty) {
+        if (changed) {
           ref.invalidateSelf(); // re-read with the freshly-marked ids
         }
       } catch (_) {/* best effort — keep the local set */}
@@ -1071,7 +1089,14 @@ final favoritesByKindProvider =
   final repo = await ref.watch(repositoryProvider.future);
   final pl = ref.watch(activePlaylistProvider);
   if (pl?.id == null) return [];
-  return repo.favoritesByKind(pl!.id!, kind);
+  final items = await repo.favoritesByKind(pl!.id!, kind);
+  if (kind == StreamKind.live) return items;
+  final off = (await ref.watch(archiveProvider.future)).offMyList;
+  if (off.isEmpty) return items;
+  return [
+    for (final it in items)
+      if (!off.contains(favKeyForItem(it))) it,
+  ];
 });
 
 /// Refresh every provider that depends on the Trakt account. Must be called
