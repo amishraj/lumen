@@ -2,47 +2,53 @@ name: tmp ios check
 on:
   push:
     branches: [claude/project-thread-cxo3b0]
+concurrency: {group: tmp-ios, cancel-in-progress: true}
 jobs:
-  ios:
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+  sim:
+    strategy:
+      fail-fast: false
+      matrix: {os: [macos-15-intel, macos-15, macos-26]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with: {channel: stable, flutter-version: "3.47.1", cache: true}
-      - run: flutter pub get
-      - run: flutter build ios --simulator --debug
-      - name: test
+      - run: flutter pub get && flutter build ios --simulator --debug --config-only
+      - name: boot
+        timeout-minutes: 10
         run: |
-          python3 ios/RunnerTests/server.py 8099 &
           mkdir -p shots
           xcrun simctl list devices available | grep iPhone | head -20
           UDID=$(xcrun simctl list devices available | grep -E 'iPhone 1[67] Pro \(' | tail -1 | grep -oE '[0-9A-F-]{36}')
-          xcrun simctl boot $UDID; xcrun simctl bootstatus $UDID
-          cd ios
-          T="xcodebuild test-without-building -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd"
-          xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd CODE_SIGNING_ALLOWED=NO -quiet 2>&1 | grep -E 'error|warning: .*Download|FAILED' || true
-          $T -skip-testing:RunnerTests/RunnerTests/testZLook 2>&1 | grep -E 'Test Case|error:|TEST|\*\*' ; R=${PIPESTATUS[0]}
-          ($T -only-testing:RunnerTests/RunnerTests/testZLook > /tmp/look.log 2>&1 &)
+          echo "UDID=$UDID" >> $GITHUB_ENV
+          xcrun simctl boot $UDID
+          nohup python3 ios/RunnerTests/server.py 8099 > /tmp/server.log 2>&1 &
+      - name: build
+        timeout-minutes: 20
+        run: |
+          cd ios; xcodebuild build-for-testing -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES > /tmp/build.log 2>&1 || (grep -E 'error' /tmp/build.log; tail -30 /tmp/build.log; exit 1)
+          grep -E 'warning: ' /tmp/build.log | grep -E 'Download|LumenWidgets' || true
+      - run: xcrun simctl bootstatus $UDID | tail -3
+        timeout-minutes: 8
+      - name: test
+        timeout-minutes: 8
+        run: |
+          cd ios; xcodebuild test-without-building -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd -parallel-testing-enabled NO -skip-testing:RunnerTests/RunnerTests/testZLook 2>&1 | tee /tmp/test.log | grep -E --line-buffered 'Test Case|error:|TEST|\*\*'
+          exit ${PIPESTATUS[0]}
+      - name: look
+        if: always()
+        timeout-minutes: 6
+        run: |
+          (cd ios; nohup xcodebuild test-without-building -workspace Runner.xcworkspace -scheme Runner -destination id=$UDID -derivedDataPath /tmp/dd -parallel-testing-enabled NO -only-testing:RunnerTests/RunnerTests/testZLook > /tmp/look.log 2>&1 &)
           for i in $(seq 60); do grep -q 'testZLook.*started' /tmp/look.log && break; sleep 2; done
-          sleep 15; xcrun simctl io $UDID screenshot ../shots/1-app.png
-          xcrun simctl launch $UDID com.apple.Preferences; sleep 5; xcrun simctl io $UDID screenshot ../shots/2-away.png
-          sleep 20; xcrun simctl io $UDID screenshot ../shots/3-later.png
-          osascript -e 'tell application "Simulator" to activate' || true
-          xcrun simctl spawn $UDID notifyutil -p com.apple.springboard.lockcomplete || true
-          sleep 3; xcrun simctl io $UDID screenshot ../shots/4-lock.png
-          sleep 40; tail -15 /tmp/look.log
-          exit $R
+          sleep 15; xcrun simctl io $UDID screenshot shots/1-app.png
+          xcrun simctl launch $UDID com.apple.Preferences; sleep 5; xcrun simctl io $UDID screenshot shots/2-away.png
+          sleep 20; xcrun simctl io $UDID screenshot shots/3-later.png
+          xcrun simctl spawn $UDID log show --last 2m --predicate 'process == "Runner" OR eventMessage CONTAINS "lumen"' --style compact 2>/dev/null | grep -iE 'activity|download' | tail -60 > shots/log.txt
+          tail -15 /tmp/look.log
+      - run: cp /tmp/*.log shots/
+        if: always()
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: shots, path: shots}
-  release:
-    runs-on: macos-15-intel
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with: {channel: stable, flutter-version: "3.47.1", cache: true}
-      - run: flutter pub get
-      - run: flutter build ios --release --no-codesign
-      - run: ls build/ios/iphoneos/Runner.app/PlugIns && plutil -p build/ios/iphoneos/Runner.app/PlugIns/LumenWidgets.appex/Info.plist
+        with: {name: "shots-${{ matrix.os }}", path: shots}
