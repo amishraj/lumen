@@ -119,6 +119,7 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
     super.initState();
     _load().then((eps) {
       if (mounted) setState(() => _episodes = eps);
+      unawaited(_pickUpNewEpisodes());
     }, onError: (Object e) {
       if (mounted) setState(() => _episodesError = e);
     });
@@ -136,6 +137,18 @@ class _AuroraSeriesScreenState extends ConsumerState<AuroraSeriesScreen> {
     final repo = await ref.read(repositoryProvider.future);
     final p = await repo.db.episodeProgressAll();
     if (mounted) setState(() => _prog = p);
+  }
+
+  /// The page opens from what is saved on the device; if TMDB has since listed
+  /// more episodes, fold them in without making anyone wait.
+  Future<void> _pickUpNewEpisodes() async {
+    try {
+      if (!mounted) return;
+      final svc = await ref.read(tmdbServiceProvider.future);
+      if (!await svc.refreshShow(_showTitle) || !mounted) return;
+      final eps = await _load();
+      if (mounted) setState(() => _episodes = eps);
+    } catch (_) {/* what's on screen stands */}
   }
 
   Future<List<Episode>> _load() async {

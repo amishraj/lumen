@@ -387,14 +387,15 @@ class TmdbService {
   }
 
   /// Full detail for a title (overview, genres, runtime, cast, art). Cached
-  /// permanently per title so each is fetched at most once.
+  /// permanently per title so each is fetched at most once; [refreshShow] is
+  /// what keeps a running show's seasons current.
   Future<TmdbInfo?> lookup(String rawTitle, {bool isShow = false}) async {
     if (!await enabled) return null;
     final (title, year) = _clean(rawTitle);
     if (title.isEmpty) return null;
 
     final type = isShow ? 'tv' : 'movie';
-    final cacheKey = 'tmdb:detail:$type:${title.toLowerCase()}|${year ?? ''}';
+    final cacheKey = _detailKey(type, title, year);
     final cached = await _repo.getSetting(cacheKey);
     if (cached != null) {
       try {
@@ -418,6 +419,63 @@ class TmdbService {
       _lookups.remove(cacheKey);
     });
   }
+
+  static String _detailKey(String type, String title, int? year) =>
+      'tmdb:detail:$type:${title.toLowerCase()}|${year ?? ''}';
+
+  /// Refetch a show's saved detail when it is old enough to be missing
+  /// something: 12 hours while the show is running, a week once it has ended.
+  /// True when a season was added or grew, i.e. the episode list on screen is
+  /// out of date. Never throws; on failure the saved copy stands.
+  Future<bool> refreshShow(String rawTitle) async {
+    try {
+      if (!await enabled) return false;
+      final (title, year) = _clean(rawTitle);
+      final cacheKey = _detailKey('tv', title, year);
+      final raw = await _repo.getSetting(cacheKey);
+      final old = raw == null ? null : jsonDecode(raw);
+      if (old is! Map || old['id'] == null) return false; // lookup's job
+
+      final ended = old['status'] == 'Ended' || old['status'] == 'Canceled';
+      final ttl =
+          ended ? const Duration(days: 7) : const Duration(hours: 12);
+      // Records saved up to 2.4.0 carry no stamp: old by definition.
+      final age = DateTime.now().millisecondsSinceEpoch -
+          ((old['_at'] as int?) ?? 0);
+      if (age < ttl.inMilliseconds) return false;
+
+      final (q, opts) = await _auth();
+      final res = await _dio.get('$_api/tv/${old['id']}',
+          queryParameters: {...q, 'append_to_response': 'credits,external_ids'},
+          options: opts);
+      final d = res.data is String ? jsonDecode(res.data) : res.data;
+      if (res.statusCode != 200 || d is! Map || d['id'] == null) return false;
+
+      final before = _episodeCounts(old), after = _episodeCounts(d);
+      final changed = [
+        for (final e in after.entries)
+          if (before[e.key] != e.value) e.key,
+      ];
+      // A saved list for a season that has since grown is short by definition.
+      for (final s in changed) {
+        await _repo.setSetting('tmdb:season:${d['id']}:$s', null);
+      }
+      await _saveDetail(cacheKey, d);
+      return changed.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Map<int, int> _episodeCounts(Map d) => {
+        for (final s in (d['seasons'] as List? ?? const []))
+          if (s is Map && s['season_number'] is num)
+            (s['season_number'] as num).toInt():
+                (s['episode_count'] as num?)?.toInt() ?? 0,
+      };
+
+  Future<void> _saveDetail(String cacheKey, Map d) => _repo.setSetting(cacheKey,
+      jsonEncode({...d, '_at': DateTime.now().millisecondsSinceEpoch}));
 
   /// How long "TMDB doesn't know this title" is believed. New shows get added.
   static const _missTtl = Duration(days: 7);
@@ -466,7 +524,7 @@ class TmdbService {
           options: opts);
       final dd = det.data is String ? jsonDecode(det.data) : det.data;
       if (dd is Map && dd['id'] != null) {
-        await _repo.setSetting(cacheKey, jsonEncode(dd));
+        await _saveDetail(cacheKey, dd);
         return TmdbInfo.fromJson(Map<String, dynamic>.from(dd), isShow);
       }
       if (det.statusCode == 404) await rememberMiss();

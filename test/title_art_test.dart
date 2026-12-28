@@ -61,7 +61,15 @@ void main() {
                       {'id': 1, 'name': 'Severance'}
                     ]
                   }
-                : {'id': 1, 'name': 'Severance', 'backdrop_path': '/b.jpg'};
+                : {
+                    'id': 1,
+                    'name': 'Severance',
+                    'backdrop_path': '/b.jpg',
+                    'seasons': [
+                      {'season_number': 1, 'episode_count': 9},
+                      {'season_number': 2, 'episode_count': 10},
+                    ],
+                  };
         r.response
           ..statusCode = status
           ..headers.contentType = ContentType.json
@@ -112,6 +120,51 @@ void main() {
       known = true;
       await repo.setSetting('tmdb:detail:tv:severance|', '0');
       expect((await look())?.backdrop, isNotNull);
+    });
+
+    test('a show that gained episodes is noticed, then left alone', () async {
+      const key = 'tmdb:detail:tv:severance|';
+      final svc = TmdbService(repo);
+      await repo.setSetting(
+          key,
+          jsonEncode({
+            'id': 1,
+            'seasons': [
+              {'season_number': 1, 'episode_count': 9}
+            ]
+          }));
+      await repo.setSetting('tmdb:season:1:1', 'kept');
+      await repo.setSetting('tmdb:season:1:2', 'short');
+
+      status = 429;
+      expect(await svc.refreshShow('Severance'), isFalse);
+      expect((await look())?.seasonNumbers, [1]); // saved copy survives
+
+      status = 200;
+      expect(await svc.refreshShow('Severance'), isTrue);
+      expect((await look())?.seasonNumbers, [1, 2]);
+      expect(await repo.getSetting('tmdb:season:1:1'), 'kept');
+      expect(await repo.getSetting('tmdb:season:1:2'), isNull);
+
+      final n = hits.length;
+      expect(await svc.refreshShow('Severance'), isFalse); // fresh: no request
+      expect(hits, hasLength(n));
+
+      Future<void> age(String showStatus) async => repo.setSetting(
+          key,
+          jsonEncode({
+            ...jsonDecode((await repo.getSetting(key))!) as Map,
+            'status': showStatus,
+            '_at': DateTime.now()
+                .subtract(const Duration(days: 1))
+                .millisecondsSinceEpoch,
+          }));
+      await age('Ended');
+      await svc.refreshShow('Severance');
+      expect(hits, hasLength(n)); // a day is nothing for a finished show
+      await age('Returning Series');
+      await svc.refreshShow('Severance');
+      expect(hits, hasLength(n + 1));
     });
 
     test('an expired list is still served when the network is down', () async {
