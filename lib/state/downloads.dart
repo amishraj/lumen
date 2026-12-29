@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/models/models.dart';
 import '../data/repositories/library_repository.dart';
 import '../data/sources/realdebrid_service.dart';
 import '../platform/app_storage.dart';
+import '../platform/native_downloads.dart';
 import '../shared/title_keys.dart';
 import '../shared/title_utils.dart';
 import 'providers.dart';
@@ -26,7 +28,12 @@ import 'providers.dart';
 ///
 /// One transfer at a time: parallel downloads on a phone share the same pipe
 /// and all arrive later; a visible queue that drains in order is both faster
-/// to first-completed-file and easier to reason about.
+/// to first-completed-file and easier to reason about. [orderQueue] decides who
+/// is next.
+///
+/// On iOS the bytes are moved by the system rather than by this process, so a
+/// download survives leaving the app; see [NativeDownloads]. The queue, its
+/// order and the database rows are the same on every platform.
 
 /// Where downloads exist as a product surface. The ask is desktop-and-pocket
 /// offline viewing; TV boxes have neither the storage habits nor the UI for
@@ -252,6 +259,50 @@ class DownloadTask {
   }
 }
 
+/// Season then episode, with specials (season 0) after the numbered seasons.
+int compareEpisodes(DownloadTask a, DownloadTask b) =>
+    _compareEpisodeNumbers(a.season, a.episode, b.season, b.episode);
+
+int _compareEpisodeNumbers(int? sa, int? ea, int? sb, int? eb) {
+  int rank(int? s) => (s == null || s == 0) ? 1 << 30 : s;
+  final s = rank(sa).compareTo(rank(sb));
+  return s != 0 ? s : (ea ?? 0).compareTo(eb ?? 0);
+}
+
+/// The order waiting downloads run in.
+///
+/// Places in the queue are first come, first served. Within the places a show
+/// holds, its episodes run in story order whatever order they were tapped in.
+/// So a film keeps its turn, and episode 1 never waits behind episode 5.
+List<DownloadTask> orderQueue(Iterable<DownloadTask> tasks) {
+  // Rows arrive newest first; reversing before a stable sort keeps two rows
+  // created in the same millisecond in the order they were added.
+  final arrival = _stableSort(tasks.toList().reversed.toList(),
+      (a, b) => a.createdAt.compareTo(b.createdAt));
+  final shows = <String, List<DownloadTask>>{};
+  for (final t in arrival) {
+    if (t.isEpisode) shows.putIfAbsent(t.groupKey, () => []).add(t);
+  }
+  final next = {
+    for (final e in shows.entries)
+      e.key: _stableSort(e.value, compareEpisodes).iterator
+  };
+  return [
+    for (final t in arrival)
+      if (t.isEpisode) (next[t.groupKey]!..moveNext()).current else t
+  ];
+}
+
+List<DownloadTask> _stableSort(
+    List<DownloadTask> l, int Function(DownloadTask, DownloadTask) by) {
+  final indexed = l.indexed.toList()
+    ..sort((a, b) {
+      final c = by(a.$2, b.$2);
+      return c != 0 ? c : a.$1.compareTo(b.$1);
+    });
+  return [for (final (_, t) in indexed) t];
+}
+
 /// One show's downloaded episodes, already sorted — the unit the offline
 /// library browses by.
 class DownloadedShow {
@@ -313,7 +364,8 @@ class DownloadLibrary {
   /// Shows with at least one finished episode, newest download first.
   final List<DownloadedShow> shows;
 
-  /// Anything not finished — downloading, queued, paused or failed.
+  /// Anything not finished: what is downloading, then what is waiting in the
+  /// order it will run, then what needs the user (paused or failed).
   final List<DownloadTask> pending;
 
   final List<DownloadTask> all;
@@ -358,10 +410,20 @@ class DownloadLibrary {
         l.fold(0, (m, t) => t.createdAt > m ? t.createdAt : m);
     shows.sort((a, b) => newest(b.episodes).compareTo(newest(a.episodes)));
     movies.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    pending.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    List<DownloadTask> queued(bool Function(DownloadTask) where) =>
+        orderQueue(pending.where(where));
 
     return DownloadLibrary(
-        movies: movies, shows: shows, pending: pending, all: tasks);
+        movies: movies,
+        shows: shows,
+        pending: [
+          ...queued((t) => t.status == DownloadStatus.active),
+          ...queued((t) => t.status == DownloadStatus.queued),
+          ...queued((t) =>
+              t.status == DownloadStatus.paused ||
+              t.status == DownloadStatus.error),
+        ],
+        all: tasks);
   }
 }
 
@@ -375,9 +437,32 @@ String formatBytes(int bytes) {
 }
 
 class DownloadManager extends StateNotifier<List<DownloadTask>> {
-  DownloadManager(this._repoFuture) : super(const []) {
+  DownloadManager(this._repoFuture, {NativeDownloads? native})
+      : _native = native,
+        super(const []) {
     _ready = _load();
+    if (native != null) {
+      _nativeEvents = native.events.listen(_onNativeEvent);
+      _lifecycle = AppLifecycleListener(onStateChange: _onLifecycle);
+    }
   }
+
+  /// Set on iOS, where the system moves the bytes. Null everywhere else.
+  final NativeDownloads? _native;
+  StreamSubscription<NativeDownloadEvent>? _nativeEvents;
+  AppLifecycleListener? _lifecycle;
+
+  /// The app is leaving, or has left, the screen: iOS must hold the whole
+  /// queue rather than just its head.
+  bool _handover = false;
+  bool _applying = false;
+  bool _applyAgain = false;
+  double? _speed;
+  final Map<String, DateTime> _lastPersist = {};
+
+  /// Episodes whose link is still being looked up. They have no row yet, but
+  /// a later episode of the same show must not jump ahead of them.
+  final List<({String showKey, int season, int episode})> _resolving = [];
 
   final Future<LibraryRepository> _repoFuture;
   late final Future<void> _ready;
@@ -415,6 +500,9 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     // The app died mid-transfer: those rows say 'active' but nothing is
     // moving. Re-queue them so opening the app picks up where it left off —
     // what someone packing for a flight actually wants.
+    //
+    // On iOS something may well be moving, or have finished, without us; the
+    // sync below puts those rows right.
     for (final t in tasks) {
       if (t.status == DownloadStatus.active) {
         await _repo!.db.downloadStatus(t.key, DownloadStatus.queued.name);
@@ -422,9 +510,49 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     }
     tasks = (await _repo!.db.downloadsAll()).map(DownloadTask.fromRow).toList();
     if (mounted) state = tasks;
+    await _syncNative();
     unawaited(sweepOrphans());
     _pump();
   }
+
+  @override
+  void dispose() {
+    _nativeEvents?.cancel();
+    _lifecycle?.dispose();
+    super.dispose();
+  }
+
+  /// Run [body], which looks up and enqueues one episode, while holding back
+  /// later episodes of the same show. Link lookups take seconds and finish in
+  /// any order, so without this, tapping episodes 1, 2, 3 could start with 3.
+  Future<T> resolvingEpisode<T>({
+    required String showKey,
+    required int season,
+    required int episode,
+    required Future<T> Function() body,
+  }) async {
+    final hold = (showKey: showKey, season: season, episode: episode);
+    _resolving.add(hold);
+    try {
+      return await body();
+    } finally {
+      _resolving.remove(hold);
+      _pump();
+    }
+  }
+
+  bool _isHeld(DownloadTask t) =>
+      t.isEpisode &&
+      _resolving.any((r) =>
+          r.showKey == t.groupKey &&
+          _compareEpisodeNumbers(r.season, r.episode, t.season, t.episode) < 0);
+
+  /// Waiting downloads that may start, in the order they should.
+  List<DownloadTask> _runnable() => [
+        for (final t in orderQueue(
+            state.where((t) => t.status == DownloadStatus.queued)))
+          if (!_isHeld(t)) t
+      ];
 
   /// Wait until the manager has read its rows — the offline screen shows a
   /// real state rather than a flash of "nothing downloaded" on cold open.
@@ -483,6 +611,7 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
       runtimeSecs: runtimeSecs,
     );
     // Restarting: any half-file from a previous attempt is stale.
+    await _native?.cancel(key).catchError((Object _) {});
     final abs = DownloadPaths.absolute(file);
     if (abs != null) {
       try {
@@ -497,6 +626,8 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     if (posterUrl != null && posterUrl.isNotEmpty) {
       unawaited(_savePoster(key, posterUrl));
     }
+    // Asked here, on the first download, so the prompt explains itself.
+    unawaited(_native?.askToNotify().catchError((Object _) {}));
     _pump();
   }
 
@@ -525,6 +656,10 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
     if (_activeKey == key) _cancel?.cancel('paused');
     _patch(key, (t) => t.copyWith(status: DownloadStatus.paused));
     await _repo!.db.downloadStatus(key, DownloadStatus.paused.name);
+    if (_native != null) {
+      await _native.pause(key).catchError((Object _) {});
+      _pump();
+    }
   }
 
   Future<void> resume(String key, {String? freshUrl}) async {
@@ -564,9 +699,11 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
         _deletedWhileActive.add(key);
         _cancel?.cancel('deleted');
       } else {
+        await _native?.cancel(key).catchError((Object _) {});
         await _deleteFilesFor(t ?? taskFor(key), key);
       }
       await _repo!.db.downloadDelete(key);
+      if (_native != null) _pump();
     } catch (_) {
       /* the row is already gone from the UI; disk sweep catches up */
     }
@@ -673,20 +810,156 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
   /// [playablePath]; this is the render-time hint.
   bool isReady(String key) => taskFor(key)?.isReady ?? false;
 
+  // ---- iOS: the system moves the bytes ------------------------------------
+
+  void _onLifecycle(AppLifecycleState s) {
+    final leaving = s != AppLifecycleState.resumed;
+    if (leaving == _handover) return;
+    _handover = leaving;
+    // Back on screen: results may have landed while Dart was suspended.
+    unawaited(leaving
+        ? _applyNative()
+        : _ready.then((_) => _syncNative()).then((_) => _pump()));
+  }
+
+  /// Bring rows in line with what iOS did while nobody was listening.
+  Future<void> _syncNative() async {
+    final native = _native;
+    if (native == null) return;
+    try {
+      final snap = await native.sync();
+      for (final e in snap.events) {
+        await _applyResult(e);
+      }
+      await _markActive({for (final r in snap.running) r.key});
+      for (final r in snap.running) {
+        _patch(r.key,
+            (t) => t.copyWith(receivedBytes: r.received, totalBytes: r.total));
+      }
+    } catch (_) {/* channel missing: rows stay queued, nothing is lost */}
+  }
+
+  /// Rows iOS is transferring are active; any other active row is waiting.
+  Future<void> _markActive(Set<String> running) async {
+    for (final t in List.of(state)) {
+      final isRunning = running.contains(t.key);
+      final next = switch (t.status) {
+        DownloadStatus.queued when isRunning => DownloadStatus.active,
+        DownloadStatus.active when !isRunning => DownloadStatus.queued,
+        _ => null,
+      };
+      if (next == null) continue;
+      _patch(t.key, (x) => x.copyWith(status: next));
+      await _repo!.db.downloadStatus(t.key, next.name);
+    }
+  }
+
+  void _onNativeEvent(NativeDownloadEvent e) {
+    unawaited(() async {
+      await _ready;
+      if (e.kind != NativeDownloadEventKind.progress) {
+        await _applyResult(e);
+        _pump();
+        return;
+      }
+      final t = taskFor(e.key);
+      // A last progress event can trail a pause or a delete.
+      if (t == null ||
+          (t.status != DownloadStatus.active &&
+              t.status != DownloadStatus.queued)) {
+        return;
+      }
+      _speed = e.bytesPerSecond ?? _speed;
+      final now = DateTime.now();
+      final last = _lastPersist[e.key];
+      _patch(
+          e.key,
+          (x) => x.copyWith(
+              status: DownloadStatus.active,
+              receivedBytes: e.received,
+              totalBytes: e.total));
+      if (last == null || now.difference(last).inSeconds >= 2) {
+        _lastPersist[e.key] = now;
+        await _repo!.db.downloadProgress(e.key,
+            receivedBytes: e.received, totalBytes: e.total);
+      }
+    }());
+  }
+
+  Future<void> _applyResult(NativeDownloadEvent e) async {
+    _lastPersist.remove(e.key);
+    final done = e.kind == NativeDownloadEventKind.done;
+    final status = done ? DownloadStatus.done : DownloadStatus.error;
+    // Patched before the first await, so the pump never offers a finished
+    // download back to iOS.
+    _patch(
+        e.key,
+        (t) => done
+            ? t.copyWith(
+                status: status,
+                receivedBytes: e.received,
+                totalBytes: e.received)
+            : t.copyWith(status: status, error: e.error));
+    if (done) {
+      await _repo!.db.downloadProgress(e.key,
+          receivedBytes: e.received, totalBytes: e.received);
+    }
+    await _repo!.db.downloadStatus(e.key, status.name, error: e.error);
+    await _native!.ack(e.key);
+  }
+
+  /// Hand iOS the queue as it stands. Calls made while one is in flight
+  /// collapse into a single follow-up with the latest queue.
+  Future<void> _applyNative() async {
+    if (_applying) {
+      _applyAgain = true;
+      return;
+    }
+    _applying = true;
+    try {
+      await _ready;
+      do {
+        _applyAgain = false;
+        final active = orderQueue(
+            state.where((t) => t.status == DownloadStatus.active));
+        final waiting = _runnable();
+        final delays = handoverDelays(
+          count: waiting.length,
+          hasActive: active.isNotEmpty,
+          received: active.firstOrNull?.receivedBytes ?? 0,
+          total: active.firstOrNull?.totalBytes,
+          bytesPerSecond: _speed,
+        );
+        NativeDownloadItem item(DownloadTask t, Duration delay) =>
+            NativeDownloadItem(
+              key: t.key,
+              url: t.url,
+              file: t.file,
+              title: t.isEpisode ? (t.showTitle ?? t.title) : t.title,
+              detail: t.isEpisode ? t.title : (t.year ?? ''),
+              delay: _handover ? delay : Duration.zero,
+            );
+        final running = await _native!.apply([
+          for (final t in active) item(t, Duration.zero),
+          for (final (i, t) in waiting.indexed) item(t, delays[i]),
+        ], handover: _handover);
+        await _markActive(running);
+      } while (_applyAgain && mounted);
+    } catch (_) {/* rows stay queued; the next change tries again */
+    } finally {
+      _applying = false;
+    }
+  }
+
   // ---- The pump: one transfer at a time -----------------------------------
 
   Future<void> _pump() async {
+    if (_native != null) return _applyNative();
     if (_pumping) return;
     _pumping = true;
     try {
       while (mounted) {
-        DownloadTask? next;
-        for (final t in state) {
-          if (t.status == DownloadStatus.queued) {
-            next = t;
-            break;
-          }
-        }
+        final next = _runnable().firstOrNull;
         if (next == null) return;
         await _run(next);
       }
@@ -819,7 +1092,8 @@ class DownloadManager extends StateNotifier<List<DownloadTask>> {
 
 final downloadManagerProvider =
     StateNotifierProvider<DownloadManager, List<DownloadTask>>(
-        (ref) => DownloadManager(ref.watch(repositoryProvider.future)));
+        (ref) => DownloadManager(ref.watch(repositoryProvider.future),
+            native: Platform.isIOS ? NativeDownloads() : null));
 
 /// The offline library, grouped for browsing. Recomputed only when the task
 /// list changes identity, which the manager does on real edits (and at ~4 Hz
@@ -1011,30 +1285,38 @@ Future<String> startEpisodeDownload(
 }) async {
   final show = cleanTitle(showName).title;
   final key = epKey(showName, season, episode);
-  final r = await _resolveDownloadUrl(ref,
-      title: show,
-      isShow: true,
-      season: season,
-      episode: episode,
-      iptvUrl: iptvUrl);
-  if (r == null) return 'No downloadable stream found for this episode.';
-  await ref.read(downloadManagerProvider.notifier).enqueue(
-        key: key,
-        title: 'S$season E$episode · $episodeTitle',
-        showTitle: show,
-        isEpisode: true,
-        season: season,
-        episode: episode,
-        url: r.url,
-        quality: r.quality,
-        showKey: titleKey(showName),
-        episodeTitle: episodeTitle,
-        year: meta.year,
-        posterUrl: meta.posterUrl,
-        overview: meta.trimmedOverview,
-        runtimeSecs: meta.runtimeSecs,
-      );
-  return 'Downloading S$season E$episode (${r.quality ?? 'auto'})…';
+  final mgr = ref.read(downloadManagerProvider.notifier);
+  return mgr.resolvingEpisode(
+    showKey: titleKey(showName),
+    season: season,
+    episode: episode,
+    body: () async {
+      final r = await _resolveDownloadUrl(ref,
+          title: show,
+          isShow: true,
+          season: season,
+          episode: episode,
+          iptvUrl: iptvUrl);
+      if (r == null) return 'No downloadable stream found for this episode.';
+      await mgr.enqueue(
+            key: key,
+            title: 'S$season E$episode · $episodeTitle',
+            showTitle: show,
+            isEpisode: true,
+            season: season,
+            episode: episode,
+            url: r.url,
+            quality: r.quality,
+            showKey: titleKey(showName),
+            episodeTitle: episodeTitle,
+            year: meta.year,
+            posterUrl: meta.posterUrl,
+            overview: meta.trimmedOverview,
+            runtimeSecs: meta.runtimeSecs,
+          );
+      return 'Downloading S$season E$episode (${r.quality ?? 'auto'})…';
+    },
+  );
 }
 
 /// Retry a failed task, resolving a FRESH link first (debrid links expire —

@@ -99,7 +99,7 @@ Releases are built **in the cloud** by GitHub Actions — no local toolchain nee
    - `Lumen-arm64.apk` / `Lumen-armv7.apk` — smaller per-architecture builds
    - `Lumen-macOS.zip` — the macOS app
    - `Lumen-Windows-Setup.exe` — installer for Windows 10/11 (64-bit), no admin rights needed
-   - `Lumen-iOS-unsigned.ipa` — sideload with AltStore / Sideloadly
+   - `Lumen-iOS-unsigned.ipa` — sideload with AltStore / Sideloadly. Keep app extensions if it asks: the Dynamic Island and Lock Screen download progress live in one
 3. Friends download from the repo's **Releases** page (or the landing page in `docs/`).
 
 > **Private repo note:** on a private repo, only collaborators can download release assets. Either add your friends as collaborators, or flip the repo to public if you want a plain shareable link. See `docs/index.html` for a Lume-style download page.
